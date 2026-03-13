@@ -4,6 +4,8 @@
 
 import type { Command } from "commander";
 import { readFileSync } from "node:fs";
+import { describeKnowledgeUnit, extractAtomicMemory } from "./src/atomic-memory.js";
+import { buildGovernanceReport, classifyArchiveNoiseCandidate, governanceEntryLabel, type GovernanceReport, type GovernanceReportEntry } from "./src/governance-report.js";
 import { loadLanceDB, type MemoryEntry, type MemoryStore } from "./src/store.js";
 import type { MemoryRetriever } from "./src/retriever.js";
 import type { MemoryScopeManager } from "./src/scopes.js";
@@ -19,6 +21,113 @@ interface CLIContext {
   scopeManager: MemoryScopeManager;
   migrator: MemoryMigrator;
   embedder?: import("./src/embedder.js").Embedder;
+}
+
+interface SearchObservationExpectation {
+  category?: string;
+  unitType?: string;
+  sourceKind?: string;
+  topAtomic?: boolean;
+  textIncludes?: string[];
+  maxArchiveNoiseInTopK?: number;
+  minTopScore?: number;
+}
+
+interface SearchObservationCase {
+  id?: string;
+  description?: string;
+  query: string;
+  expected?: SearchObservationExpectation;
+}
+
+interface SearchObservationTopHit {
+  id: string;
+  text: string;
+  category: string;
+  scope: string;
+  score: number;
+  atomic?: NonNullable<ReturnType<typeof extractAtomicMemory>>;
+  archiveNoiseReasons: string[];
+}
+
+interface SearchObservationCaseResult {
+  id: string;
+  description?: string;
+  query: string;
+  pass: boolean | null;
+  failures: string[];
+  noiseInTopK: number;
+  topHit: SearchObservationTopHit | null;
+  topResults: Array<{
+    id: string;
+    category: string;
+    score: number;
+    archiveNoise: boolean;
+    atomic: boolean;
+  }>;
+}
+
+interface SearchObservationReport {
+  summary: {
+    totalCases: number;
+    expectationCases: number;
+    passedCases: number;
+    failedCases: number;
+    noResultCases: number;
+    topAtomicCount: number;
+    topArchiveNoiseCount: number;
+    casesWithArchiveNoiseInTopK: number;
+  };
+  cases: SearchObservationCaseResult[];
+}
+
+interface GovernanceReviewPacketItem {
+  queue: "verify" | "archive";
+  proposedAction: "metadata-verify" | "archive-review";
+  riskLevel: "low" | "medium";
+  id: string;
+  category: string;
+  scope: string;
+  importance: number;
+  text: string;
+  reasons: string[];
+  atomic?: NonNullable<ReturnType<typeof extractAtomicMemory>>;
+}
+
+interface GovernanceReviewPacket {
+  summary: {
+    mode: "all" | "verify" | "archive";
+    verifyCount: number;
+    archiveCount: number;
+    totalReviewItems: number;
+  };
+  queues: {
+    verify: GovernanceReviewPacketItem[];
+    archive: GovernanceReviewPacketItem[];
+  };
+}
+
+interface ReviewPacketQueueComparison {
+  beforeCount: number;
+  afterCount: number;
+  overlapCount: number;
+  addedCount: number;
+  removedCount: number;
+  overlapRatio: number;
+  retainedIds: string[];
+  addedIds: string[];
+  removedIds: string[];
+}
+
+interface GovernanceReviewPacketComparison {
+  summary: {
+    beforeFile: string;
+    afterFile: string;
+  };
+  queues: {
+    verify: ReviewPacketQueueComparison;
+    archive: ReviewPacketQueueComparison;
+  };
 }
 
 // ============================================================================
@@ -46,11 +155,436 @@ function formatMemory(memory: any, index?: number): string {
   const date = new Date(memory.timestamp || memory.createdAt || Date.now()).toISOString().split('T')[0];
   const fullText = String(memory.text || "");
   const text = fullText.slice(0, 100) + (fullText.length > 100 ? "..." : "");
-  return `${prefix}[${id}] [${memory.category}:${memory.scope}] ${text} (${date})`;
+  const atomic = extractAtomicMemory(memory?.metadata);
+  const atomicBadge = atomic
+    ? `, unit=${atomic.unitType}, source=${atomic.sourceKind}, confidence=${Math.round(atomic.confidence * 100)}%`
+    : "";
+  return `${prefix}[${id}] [${memory.category}:${memory.scope}] ${text} (${date}${atomicBadge})`;
+}
+
+function serializeMemory(memory: MemoryEntry) {
+  const atomic = extractAtomicMemory(memory.metadata);
+  return {
+    id: memory.id,
+    text: memory.text,
+    category: memory.category,
+    scope: memory.scope,
+    importance: memory.importance,
+    timestamp: memory.timestamp,
+    ...(atomic ? { atomic } : {}),
+    knowledgeUnit: describeKnowledgeUnit(memory),
+  };
 }
 
 function formatJson(obj: any): string {
   return JSON.stringify(obj, null, 2);
+}
+
+function formatGovernanceEntries(title: string, entries: GovernanceReportEntry[], limit = 5): string[] {
+  const lines = [`${title}: ${entries.length}`];
+  entries.slice(0, limit).forEach((entry, index) => {
+    lines.push(`  ${index + 1}. ${governanceEntryLabel(entry)}`);
+    lines.push(`     - ${entry.reasons.join("；")}`);
+  });
+  if (entries.length > limit) lines.push(`     ... 还有 ${entries.length - limit} 条`);
+  return lines;
+}
+
+function formatGovernanceReport(report: GovernanceReport): string {
+  const { summary, buckets } = report;
+  const lines = [
+    "Governance Report:",
+    `• total: ${summary.totalCount}`,
+    `• atomic/plain: ${summary.atomicCount}/${summary.plainCount}`,
+    `• high-value atomic: ${summary.highValueAtomicCount}`,
+    `• verify candidates: ${summary.verifyCandidateCount}`,
+    `• merge/supersede candidates: ${summary.mergeCandidateCount}`,
+    `• archive/noise candidates: ${summary.archiveNoiseCandidateCount}`,
+    `• plain risk: ready=${summary.plainRiskCounts.ready}, cautious=${summary.plainRiskCounts.cautious}, hold=${summary.plainRiskCounts.hold}, noise=${summary.plainRiskCounts.noise}`,
+    "",
+    "Rules:",
+    "• high-value atomic = 高 importance + 高 confidence + user/tool 来源",
+    "• verify = sourceKind 偏 agent/imported，或 confidence/sourceRef 较弱",
+    "• merge/supersede = 同 scope/category 下高文本重叠",
+    "• archive/noise = 会话元信息/测试残留/明显低价值归档候选",
+    "• plain risk = ready / cautious / hold / noise 四层",
+    "",
+    ...formatGovernanceEntries("High-value atomic", buckets.highValueAtomic),
+    "",
+    ...formatGovernanceEntries("Verify candidates", buckets.verifyCandidates),
+    "",
+    ...formatGovernanceEntries("Archive/noise candidates", buckets.archiveNoiseCandidates),
+    "",
+    ...formatGovernanceEntries("Plain-ready", buckets.plainRisk.ready),
+    "",
+    ...formatGovernanceEntries("Plain-cautious", buckets.plainRisk.cautious),
+    "",
+    ...formatGovernanceEntries("Plain-hold", buckets.plainRisk.hold),
+    "",
+    ...formatGovernanceEntries("Plain-noise", buckets.plainRisk.noise),
+  ];
+
+  if (buckets.mergeCandidates.length > 0) {
+    lines.push("");
+    lines.push(`Merge/supersede candidates: ${buckets.mergeCandidates.length}`);
+    buckets.mergeCandidates.slice(0, 5).forEach((candidate, index) => {
+      lines.push(`  ${index + 1}. ${candidate.recommendedAction.toUpperCase()} ${candidate.primary.id} <- ${candidate.secondary.id}`);
+      lines.push(`     - ${candidate.reasons.join("；")}`);
+    });
+    if (buckets.mergeCandidates.length > 5) lines.push(`     ... 还有 ${buckets.mergeCandidates.length - 5} 对`);
+  }
+
+  return lines.join("\n");
+}
+
+function loadObservationCases(filePath: string): SearchObservationCase[] {
+  const raw = JSON.parse(readFileSync(filePath, "utf8"));
+  const items = Array.isArray(raw) ? raw : raw?.cases;
+  if (!Array.isArray(items)) {
+    throw new Error("Observation cases file must be an array or an object with a cases array");
+  }
+  return items.map((item, index) => {
+    if (!item || typeof item.query !== "string" || item.query.trim().length === 0) {
+      throw new Error(`Observation case #${index + 1} is missing a valid query`);
+    }
+    return {
+      id: typeof item.id === "string" && item.id.trim() ? item.id.trim() : `case-${index + 1}`,
+      description: typeof item.description === "string" ? item.description : undefined,
+      query: item.query,
+      expected: item.expected && typeof item.expected === "object" ? item.expected : undefined,
+    } satisfies SearchObservationCase;
+  });
+}
+
+function buildObservationTopHit(result: Awaited<ReturnType<MemoryRetriever["retrieve"]>>[number]): SearchObservationTopHit {
+  const archiveNoiseReasons = classifyArchiveNoiseCandidate(result.entry) || [];
+  return {
+    id: result.entry.id,
+    text: result.entry.text,
+    category: result.entry.category,
+    scope: result.entry.scope,
+    score: result.score,
+    atomic: extractAtomicMemory(result.entry.metadata) || undefined,
+    archiveNoiseReasons,
+  };
+}
+
+function evaluateObservationCase(
+  item: SearchObservationCase,
+  results: Awaited<ReturnType<MemoryRetriever["retrieve"]>>,
+): SearchObservationCaseResult {
+  const topHit = results[0] ? buildObservationTopHit(results[0]) : null;
+  const noiseInTopK = results.filter((result) => Boolean(classifyArchiveNoiseCandidate(result.entry))).length;
+  const failures: string[] = [];
+  const expected = item.expected;
+
+  if (expected) {
+    if (!topHit) {
+      failures.push("无结果");
+    } else {
+      if (expected.topAtomic !== undefined && Boolean(topHit.atomic) !== expected.topAtomic) {
+        failures.push(`topAtomic 期望=${expected.topAtomic} 实际=${Boolean(topHit.atomic)}`);
+      }
+      if (expected.category && topHit.category !== expected.category) {
+        failures.push(`category 期望=${expected.category} 实际=${topHit.category}`);
+      }
+      if (expected.unitType && topHit.atomic?.unitType !== expected.unitType) {
+        failures.push(`unitType 期望=${expected.unitType} 实际=${topHit.atomic?.unitType || "plain"}`);
+      }
+      if (expected.sourceKind && topHit.atomic?.sourceKind !== expected.sourceKind) {
+        failures.push(`sourceKind 期望=${expected.sourceKind} 实际=${topHit.atomic?.sourceKind || "plain"}`);
+      }
+      if (expected.textIncludes?.length) {
+        const lowered = topHit.text.toLowerCase();
+        const missing = expected.textIncludes.filter((token) => !lowered.includes(String(token).toLowerCase()));
+        if (missing.length > 0) {
+          failures.push(`top text 缺少关键词: ${missing.join(", ")}`);
+        }
+      }
+      if (expected.maxArchiveNoiseInTopK !== undefined && noiseInTopK > expected.maxArchiveNoiseInTopK) {
+        failures.push(`top-k archive/noise 数量超限: ${noiseInTopK} > ${expected.maxArchiveNoiseInTopK}`);
+      }
+      if (expected.minTopScore !== undefined && topHit.score < expected.minTopScore) {
+        failures.push(`top score 过低: ${topHit.score.toFixed(3)} < ${expected.minTopScore}`);
+      }
+    }
+  }
+
+  return {
+    id: item.id || item.query,
+    description: item.description,
+    query: item.query,
+    pass: expected ? failures.length === 0 : null,
+    failures,
+    noiseInTopK,
+    topHit,
+    topResults: results.map((result) => ({
+      id: result.entry.id,
+      category: result.entry.category,
+      score: result.score,
+      archiveNoise: Boolean(classifyArchiveNoiseCandidate(result.entry)),
+      atomic: Boolean(extractAtomicMemory(result.entry.metadata)),
+    })),
+  };
+}
+
+function buildObservationReport(cases: SearchObservationCaseResult[]): SearchObservationReport {
+  const expectationCases = cases.filter((item) => item.pass !== null);
+  return {
+    summary: {
+      totalCases: cases.length,
+      expectationCases: expectationCases.length,
+      passedCases: expectationCases.filter((item) => item.pass === true).length,
+      failedCases: expectationCases.filter((item) => item.pass === false).length,
+      noResultCases: cases.filter((item) => !item.topHit).length,
+      topAtomicCount: cases.filter((item) => Boolean(item.topHit?.atomic)).length,
+      topArchiveNoiseCount: cases.filter((item) => Boolean(item.topHit?.archiveNoiseReasons.length)).length,
+      casesWithArchiveNoiseInTopK: cases.filter((item) => item.noiseInTopK > 0).length,
+    },
+    cases,
+  };
+}
+
+function formatObservationReport(report: SearchObservationReport): string {
+  const lines = [
+    "Search Observation Report:",
+    `• cases: ${report.summary.totalCases}`,
+    `• expectation cases: ${report.summary.expectationCases}`,
+    `• passed/failed: ${report.summary.passedCases}/${report.summary.failedCases}`,
+    `• no result: ${report.summary.noResultCases}`,
+    `• top atomic: ${report.summary.topAtomicCount}`,
+    `• top archive/noise: ${report.summary.topArchiveNoiseCount}`,
+    `• cases with archive/noise in top-k: ${report.summary.casesWithArchiveNoiseInTopK}`,
+  ];
+
+  report.cases.forEach((item, index) => {
+    const status = item.pass === null ? "INFO" : item.pass ? "PASS" : "FAIL";
+    lines.push("");
+    lines.push(`${index + 1}. [${status}] ${item.id}: ${item.query}`);
+    if (item.description) lines.push(`   - ${item.description}`);
+    if (item.topHit) {
+      const atomic = item.topHit.atomic
+        ? `, unit=${item.topHit.atomic.unitType}, source=${item.topHit.atomic.sourceKind}`
+        : ", plain";
+      const archive = item.topHit.archiveNoiseReasons.length > 0 ? `, archiveNoise=${item.topHit.archiveNoiseReasons.join("；")}` : "";
+      lines.push(`   - top: [${item.topHit.category}:${item.topHit.scope}] score=${item.topHit.score.toFixed(3)}${atomic}${archive}`);
+    } else {
+      lines.push("   - top: 无结果");
+    }
+    lines.push(`   - top-k archive/noise count: ${item.noiseInTopK}`);
+    if (item.failures.length > 0) {
+      lines.push(`   - failures: ${item.failures.join("；")}`);
+    }
+  });
+
+  return lines.join("\n");
+}
+
+function toReviewPacketItem(queue: "verify" | "archive", entry: GovernanceReportEntry): GovernanceReviewPacketItem {
+  return {
+    queue,
+    proposedAction: queue === "verify" ? "metadata-verify" : "archive-review",
+    riskLevel: queue === "verify" ? "low" : "medium",
+    id: entry.id,
+    category: entry.category,
+    scope: entry.scope,
+    importance: entry.importance,
+    text: entry.text,
+    reasons: entry.reasons,
+    atomic: entry.knowledgeUnit.atomic,
+  };
+}
+
+function buildReviewPacket(
+  report: GovernanceReport,
+  mode: "all" | "verify" | "archive",
+  limit: number,
+): GovernanceReviewPacket {
+  const verify = (mode === "all" || mode === "verify")
+    ? report.buckets.verifyCandidates.slice(0, limit).map((entry) => toReviewPacketItem("verify", entry))
+    : [];
+  const archive = (mode === "all" || mode === "archive")
+    ? report.buckets.archiveNoiseCandidates.slice(0, limit).map((entry) => toReviewPacketItem("archive", entry))
+    : [];
+
+  return {
+    summary: {
+      mode,
+      verifyCount: verify.length,
+      archiveCount: archive.length,
+      totalReviewItems: verify.length + archive.length,
+    },
+    queues: { verify, archive },
+  };
+}
+
+function normalizeReviewPacketItem(
+  queue: "verify" | "archive",
+  item: Record<string, unknown>,
+): GovernanceReviewPacketItem {
+  const atomic = item.atomic && typeof item.atomic === "object"
+    ? item.atomic as NonNullable<ReturnType<typeof extractAtomicMemory>>
+    : undefined;
+  return {
+    queue,
+    proposedAction: item.proposedAction === "archive-review" ? "archive-review" : "metadata-verify",
+    riskLevel: item.riskLevel === "medium" ? "medium" : "low",
+    id: String(item.id || "unknown"),
+    category: String(item.category || "unknown"),
+    scope: String(item.scope || "unknown"),
+    importance: Number.isFinite(item.importance) ? Number(item.importance) : 0,
+    text: String(item.text || item.textLead || ""),
+    reasons: Array.isArray(item.reasons) ? item.reasons.map((reason) => String(reason)) : [],
+    atomic,
+  };
+}
+
+function loadReviewPacketFile(filePath: string): GovernanceReviewPacket {
+  const raw = JSON.parse(readFileSync(filePath, "utf8")) as Record<string, unknown>;
+  if (raw.queues && typeof raw.queues === "object") {
+    const queues = raw.queues as Record<string, unknown>;
+    const verify = Array.isArray(queues.verify)
+      ? queues.verify.map((item) => normalizeReviewPacketItem("verify", item as Record<string, unknown>))
+      : [];
+    const archive = Array.isArray(queues.archive)
+      ? queues.archive.map((item) => normalizeReviewPacketItem("archive", item as Record<string, unknown>))
+      : [];
+    return {
+      summary: {
+        mode: raw.summary && typeof raw.summary === "object" && (raw.summary as Record<string, unknown>).mode === "verify"
+          ? "verify"
+          : raw.summary && typeof raw.summary === "object" && (raw.summary as Record<string, unknown>).mode === "archive"
+            ? "archive"
+            : "all",
+        verifyCount: verify.length,
+        archiveCount: archive.length,
+        totalReviewItems: verify.length + archive.length,
+      },
+      queues: { verify, archive },
+    };
+  }
+
+  const verify = Array.isArray(raw.verify)
+    ? raw.verify.map((item) => normalizeReviewPacketItem("verify", item as Record<string, unknown>))
+    : [];
+  const archive = Array.isArray(raw.archive)
+    ? raw.archive.map((item) => normalizeReviewPacketItem("archive", item as Record<string, unknown>))
+    : [];
+
+  return {
+    summary: {
+      mode: raw.summary && typeof raw.summary === "object" && (raw.summary as Record<string, unknown>).mode === "verify"
+        ? "verify"
+        : raw.summary && typeof raw.summary === "object" && (raw.summary as Record<string, unknown>).mode === "archive"
+          ? "archive"
+          : "all",
+      verifyCount: verify.length,
+      archiveCount: archive.length,
+      totalReviewItems: verify.length + archive.length,
+    },
+    queues: { verify, archive },
+  };
+}
+
+function compareReviewPacketQueue(
+  beforeItems: GovernanceReviewPacketItem[],
+  afterItems: GovernanceReviewPacketItem[],
+): ReviewPacketQueueComparison {
+  const beforeIds = beforeItems.map((item) => item.id);
+  const afterIds = afterItems.map((item) => item.id);
+  const beforeSet = new Set(beforeIds);
+  const afterSet = new Set(afterIds);
+  const retainedIds = afterIds.filter((id) => beforeSet.has(id));
+  const addedIds = afterIds.filter((id) => !beforeSet.has(id));
+  const removedIds = beforeIds.filter((id) => !afterSet.has(id));
+  const unionCount = new Set([...beforeIds, ...afterIds]).size;
+  const overlapRatio = unionCount === 0 ? 1 : Number((retainedIds.length / unionCount).toFixed(3));
+  return {
+    beforeCount: beforeIds.length,
+    afterCount: afterIds.length,
+    overlapCount: retainedIds.length,
+    addedCount: addedIds.length,
+    removedCount: removedIds.length,
+    overlapRatio,
+    retainedIds,
+    addedIds,
+    removedIds,
+  };
+}
+
+function buildReviewPacketComparison(
+  beforeFile: string,
+  beforePacket: GovernanceReviewPacket,
+  afterFile: string,
+  afterPacket: GovernanceReviewPacket,
+): GovernanceReviewPacketComparison {
+  return {
+    summary: {
+      beforeFile,
+      afterFile,
+    },
+    queues: {
+      verify: compareReviewPacketQueue(beforePacket.queues.verify, afterPacket.queues.verify),
+      archive: compareReviewPacketQueue(beforePacket.queues.archive, afterPacket.queues.archive),
+    },
+  };
+}
+
+function formatReviewPacket(packet: GovernanceReviewPacket): string {
+  const lines = [
+    "Governance Review Packet:",
+    `• mode: ${packet.summary.mode}`,
+    `• verify queue: ${packet.summary.verifyCount}`,
+    `• archive queue: ${packet.summary.archiveCount}`,
+    `• total items: ${packet.summary.totalReviewItems}`,
+  ];
+
+  const sections: Array<[string, GovernanceReviewPacketItem[]]> = [
+    ["Verify queue", packet.queues.verify],
+    ["Archive queue", packet.queues.archive],
+  ];
+
+  for (const [title, items] of sections) {
+    lines.push("");
+    lines.push(`${title}:`);
+    if (items.length === 0) {
+      lines.push("  (empty)");
+      continue;
+    }
+    items.forEach((item, index) => {
+      const atomic = item.atomic ? `unit=${item.atomic.unitType}, source=${item.atomic.sourceKind}` : "plain";
+      lines.push(`  ${index + 1}. [${item.id}] ${item.proposedAction} / risk=${item.riskLevel}`);
+      lines.push(`     - [${item.category}:${item.scope}] importance=${item.importance.toFixed(2)}, ${atomic}`);
+      lines.push(`     - ${item.reasons.join("；")}`);
+    });
+  }
+
+  return lines.join("\n");
+}
+
+function formatReviewPacketComparison(comparison: GovernanceReviewPacketComparison): string {
+  const lines = [
+    "Governance Review Packet Comparison:",
+    `• before: ${comparison.summary.beforeFile}`,
+    `• after: ${comparison.summary.afterFile}`,
+  ];
+
+  const sections: Array<[string, ReviewPacketQueueComparison]> = [
+    ["Verify queue", comparison.queues.verify],
+    ["Archive queue", comparison.queues.archive],
+  ];
+
+  for (const [title, queue] of sections) {
+    lines.push("");
+    lines.push(`${title}:`);
+    lines.push(`  • before=${queue.beforeCount}, after=${queue.afterCount}, overlap=${queue.overlapCount}, ratio=${queue.overlapRatio}`);
+    lines.push(`  • added=${queue.addedCount}, removed=${queue.removedCount}`);
+    lines.push(`  • retained IDs: ${queue.retainedIds.join(", ") || "(none)"}`);
+    lines.push(`  • added IDs: ${queue.addedIds.join(", ") || "(none)"}`);
+    lines.push(`  • removed IDs: ${queue.removedIds.join(", ") || "(none)"}`);
+  }
+
+  return lines.join("\n");
 }
 
 // ============================================================================
@@ -97,7 +631,7 @@ export function registerMemoryCLI(program: Command, context: CLIContext): void {
         );
 
         if (options.json) {
-          console.log(formatJson(memories));
+          console.log(formatJson(memories.map((memory) => serializeMemory(memory))));
         } else {
           if (memories.length === 0) {
             console.log("No memories found.");
@@ -136,6 +670,7 @@ export function registerMemoryCLI(program: Command, context: CLIContext): void {
           limit,
           scopeFilter,
           category: options.category,
+          source: "manual",
         });
 
         if (options.json) {
@@ -195,6 +730,7 @@ export function registerMemoryCLI(program: Command, context: CLIContext): void {
         } else {
           console.log(`Memory Statistics:`);
           console.log(`• Total memories: ${stats.totalCount}`);
+          console.log(`• Atomic memories: ${stats.atomicCount}`);
           console.log(`• Available scopes: ${scopeStats.totalScopes}`);
           console.log(`• Retrieval mode: ${retrievalConfig.mode}`);
           console.log(`• FTS support: ${context.store.hasFtsSupport ? 'Yes' : 'No'}`);
@@ -210,9 +746,154 @@ export function registerMemoryCLI(program: Command, context: CLIContext): void {
           Object.entries(stats.categoryCounts).forEach(([category, count]) => {
             console.log(`  • ${category}: ${count}`);
           });
+
+          console.log();
+          console.log("Atomic memories by unit type:");
+          if (Object.keys(stats.atomicUnitTypeCounts).length === 0) {
+            console.log(`  • none`);
+          } else {
+            Object.entries(stats.atomicUnitTypeCounts).forEach(([unitType, count]) => {
+              console.log(`  • ${unitType}: ${count}`);
+            });
+          }
+
+          console.log();
+          console.log("Atomic memories by source kind:");
+          if (Object.keys(stats.atomicSourceKindCounts).length === 0) {
+            console.log(`  • none`);
+          } else {
+            Object.entries(stats.atomicSourceKindCounts).forEach(([sourceKind, count]) => {
+              console.log(`  • ${sourceKind}: ${count}`);
+            });
+          }
         }
       } catch (error) {
         console.error("Failed to get statistics:", error);
+        process.exit(1);
+      }
+    });
+
+  memory
+    .command("governance-report")
+    .description("Summarize memory governance candidates and plain-risk tiers")
+    .option("--scope <scope>", "Filter by scope")
+    .option("--limit <n>", "Maximum number of memories to scan (defaults to scope total)")
+    .option("--json", "Output as JSON")
+    .action(async (options) => {
+      try {
+        let scopeFilter: string[] | undefined;
+        if (options.scope) {
+          scopeFilter = [options.scope];
+        }
+
+        const stats = await context.store.stats(scopeFilter);
+        const requestedLimit = options.limit ? clampInt(parseInt(options.limit), 1, 1000) : stats.totalCount;
+        const scanLimit = clampInt(requestedLimit || stats.totalCount || 50, 1, 1000);
+        const entries = await context.store.list(scopeFilter, undefined, scanLimit, 0);
+        const report = buildGovernanceReport(entries);
+
+        if (options.json) {
+          console.log(formatJson(report));
+        } else {
+          console.log(formatGovernanceReport(report));
+        }
+      } catch (error) {
+        console.error("Failed to build governance report:", error);
+        process.exit(1);
+      }
+    });
+
+  memory
+    .command("observe-search <casesFile>")
+    .description("Run a read-only query observation suite and summarize top-hit governance signals")
+    .option("--scope <scope>", "Filter by scope")
+    .option("--category <category>", "Filter all searches by category")
+    .option("--limit <n>", "Maximum number of results per query", "3")
+    .option("--json", "Output as JSON")
+    .action(async (casesFile, options) => {
+      try {
+        const limit = clampInt(parseInt(options.limit), 1, 10);
+        let scopeFilter: string[] | undefined;
+        if (options.scope) {
+          scopeFilter = [options.scope];
+        }
+
+        const cases = loadObservationCases(casesFile);
+        const observations: SearchObservationCaseResult[] = [];
+
+        for (const item of cases) {
+          const results = await context.retriever.retrieve({
+            query: item.query,
+            limit,
+            scopeFilter,
+            category: options.category,
+          });
+          observations.push(evaluateObservationCase(item, results));
+        }
+
+        const report = buildObservationReport(observations);
+        if (options.json) {
+          console.log(formatJson(report));
+        } else {
+          console.log(formatObservationReport(report));
+        }
+      } catch (error) {
+        console.error("Search observation failed:", error);
+        process.exit(1);
+      }
+    });
+
+  memory
+    .command("review-packet")
+    .description("Build a read-only human-in-the-loop governance review packet from live memory")
+    .option("--scope <scope>", "Filter by scope")
+    .option("--mode <mode>", "Packet mode: all | verify | archive", "all")
+    .option("--scan-limit <n>", "Maximum number of memories to scan (defaults to scope total)")
+    .option("--limit <n>", "Maximum number of review items per queue", "10")
+    .option("--json", "Output as JSON")
+    .action(async (options) => {
+      try {
+        const mode = ["all", "verify", "archive"].includes(options.mode) ? options.mode : "all";
+        const reviewLimit = clampInt(parseInt(options.limit), 1, 50);
+        let scopeFilter: string[] | undefined;
+        if (options.scope) {
+          scopeFilter = [options.scope];
+        }
+
+        const stats = await context.store.stats(scopeFilter);
+        const requestedLimit = options.scanLimit ? clampInt(parseInt(options.scanLimit), 1, 1000) : stats.totalCount;
+        const scanLimit = clampInt(requestedLimit || stats.totalCount || 50, 1, 1000);
+        const entries = await context.store.list(scopeFilter, undefined, scanLimit, 0);
+        const report = buildGovernanceReport(entries);
+        const packet = buildReviewPacket(report, mode as "all" | "verify" | "archive", reviewLimit);
+
+        if (options.json) {
+          console.log(formatJson(packet));
+        } else {
+          console.log(formatReviewPacket(packet));
+        }
+      } catch (error) {
+        console.error("Failed to build governance review packet:", error);
+        process.exit(1);
+      }
+    });
+
+  memory
+    .command("review-compare <beforeFile> <afterFile>")
+    .description("Compare two review-packet JSON snapshots and report queue overlap/churn")
+    .option("--json", "Output as JSON")
+    .action(async (beforeFile, afterFile, options) => {
+      try {
+        const beforePacket = loadReviewPacketFile(beforeFile);
+        const afterPacket = loadReviewPacketFile(afterFile);
+        const comparison = buildReviewPacketComparison(beforeFile, beforePacket, afterFile, afterPacket);
+        if (options.json) {
+          console.log(formatJson(comparison));
+        } else {
+          console.log(formatReviewPacketComparison(comparison));
+        }
+      } catch (error) {
+        console.error("Failed to compare governance review packets:", error);
         process.exit(1);
       }
     });
@@ -379,25 +1060,75 @@ export function registerMemoryCLI(program: Command, context: CLIContext): void {
               continue;
             }
 
-            // Check for duplicates
-            const existing = await context.retriever.retrieve({
-              query: text,
-              limit: 1,
-              scopeFilter: [targetScope],
-            });
-            if (existing.length > 0 && existing[0].score > 0.95) {
+            const categoryRaw = memory.category;
+            const category: MemoryEntry["category"] =
+              categoryRaw === "preference" ||
+              categoryRaw === "fact" ||
+              categoryRaw === "decision" ||
+              categoryRaw === "entity" ||
+              categoryRaw === "other"
+                ? categoryRaw
+                : "other";
+
+            const importanceRaw = Number(memory.importance);
+            const importance = Number.isFinite(importanceRaw)
+              ? Math.max(0, Math.min(1, importanceRaw))
+              : 0.7;
+
+            const timestampRaw = Number(memory.timestamp);
+            const timestamp = Number.isFinite(timestampRaw) ? timestampRaw : Date.now();
+
+            const metadataRaw = memory.metadata;
+            const metadata =
+              typeof metadataRaw === "string"
+                ? metadataRaw
+                : metadataRaw != null
+                  ? JSON.stringify(metadataRaw)
+                  : "{}";
+
+            const idRaw = memory.id;
+            const id = typeof idRaw === "string" && idRaw.length > 0 ? idRaw : undefined;
+
+            if (id && (await context.store.hasId(id))) {
               skipped++;
               continue;
             }
 
+            if (!id) {
+              const existing = await context.retriever.retrieve({
+                query: text,
+                limit: 1,
+                scopeFilter: [targetScope],
+              });
+              if (existing.length > 0 && existing[0].score > 0.95) {
+                skipped++;
+                continue;
+              }
+            }
+
             const vector = await context.embedder.embedPassage(text);
-            await context.store.store({
-              text,
-              vector,
-              importance: memory.importance ?? 0.7,
-              category: memory.category || "other",
-              scope: targetScope,
-            });
+            const effectiveScope = options.scope || memory.scope || targetScope;
+            if (id) {
+              await context.store.importEntry({
+                id,
+                text,
+                vector,
+                category,
+                scope: effectiveScope,
+                importance,
+                timestamp,
+                metadata,
+              });
+            } else {
+              await context.store.store({
+                text,
+                vector,
+                importance,
+                category,
+                scope: effectiveScope,
+                metadata,
+              });
+            }
             imported++;
           } catch (error) {
             console.warn(`Failed to import memory: ${error}`);

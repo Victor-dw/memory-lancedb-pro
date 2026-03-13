@@ -10,13 +10,15 @@ import { readFile, readdir, writeFile, mkdir } from "node:fs/promises";
 import { readFileSync } from "node:fs";
 
 // Import core components
-import { MemoryStore } from "./src/store.js";
+import { MemoryStore, validateStoragePath } from "./src/store.js";
 import { createEmbedder, getVectorDimensions } from "./src/embedder.js";
 import { createRetriever, DEFAULT_RETRIEVAL_CONFIG } from "./src/retriever.js";
 import { createScopeManager } from "./src/scopes.js";
 import { createMigrator } from "./src/migrate.js";
 import { registerAllMemoryTools } from "./src/tools.js";
 import { shouldSkipRetrieval } from "./src/adaptive-retrieval.js";
+import { extractAutoCaptureCandidates, storeAutoCaptureCandidates } from "./src/auto-capture.js";
+import { AccessTracker } from "./src/access-tracker.js";
 import { createMemoryCLI } from "./cli.js";
 
 // ============================================================================
@@ -33,6 +35,7 @@ interface PluginConfig {
     taskQuery?: string;
     taskPassage?: string;
     normalized?: boolean;
+    chunking?: boolean;
   };
   dbPath?: string;
   autoCapture?: boolean;
@@ -56,6 +59,8 @@ interface PluginConfig {
     lengthNormAnchor?: number;
     hardMinScore?: number;
     timeDecayHalfLifeDays?: number;
+    reinforcementFactor?: number;
+    maxHalfLifeMultiplier?: number;
   };
   scopes?: {
     default?: string;
@@ -97,91 +102,6 @@ function parsePositiveInt(value: unknown): number | undefined {
     if (Number.isFinite(n) && n > 0) return Math.floor(n);
   }
   return undefined;
-}
-
-// ============================================================================
-// Capture & Category Detection (from old plugin)
-// ============================================================================
-
-const MEMORY_TRIGGERS = [
-  /zapamatuj si|pamatuj|remember/i,
-  /preferuji|radši|nechci|prefer/i,
-  /rozhodli jsme|budeme používat/i,
-  /\b(we )?decided\b|we'?ll use|we will use|switch(ed)? to|migrate(d)? to|going forward|from now on/i,
-  /\+\d{10,}/,
-  /[\w.-]+@[\w.-]+\.\w+/,
-  /můj\s+\w+\s+je|je\s+můj/i,
-  /my\s+\w+\s+is|is\s+my/i,
-  /i (like|prefer|hate|love|want|need|care)/i,
-  /always|never|important/i,
-  // Chinese triggers (Traditional & Simplified)
-  /記住|记住|記一下|记一下|別忘了|别忘了|備註|备注/,
-  /偏好|喜好|喜歡|喜欢|討厭|讨厌|不喜歡|不喜欢|愛用|爱用|習慣|习惯/,
-  /決定|决定|選擇了|选择了|改用|換成|换成|以後用|以后用/,
-  /我的\S+是|叫我|稱呼|称呼/,
-  /老是|講不聽|總是|总是|從不|从不|一直|每次都/,
-  /重要|關鍵|关键|注意|千萬別|千万别/,
-  /幫我|筆記|存檔|存起來|存一下|重點|原則|底線/,
-];
-
-const CAPTURE_EXCLUDE_PATTERNS = [
-  // Memory management / meta-ops: do not store as long-term memory
-  /\b(memory-pro|memory_store|memory_recall|memory_forget|memory_update)\b/i,
-  /\bopenclaw\s+memory-pro\b/i,
-  /\b(delete|remove|forget|purge|cleanup|clean up|clear)\b.*\b(memory|memories|entry|entries)\b/i,
-  /\b(memory|memories)\b.*\b(delete|remove|forget|purge|cleanup|clean up|clear)\b/i,
-  /\bhow do i\b.*\b(delete|remove|forget|purge|cleanup|clear)\b/i,
-  /(删除|刪除|清理|清除).{0,12}(记忆|記憶|memory)/i,
-];
-
-
-export function shouldCapture(text: string): boolean {
-  const s = text.trim();
-
-  // CJK characters carry more meaning per character, use lower minimum threshold
-  const hasCJK = /[\u4e00-\u9fff\u3040-\u309f\u30a0-\u30ff\uac00-\ud7af]/.test(s);
-  const minLen = hasCJK ? 4 : 10;
-  if (s.length < minLen || s.length > 500) {
-    return false;
-  }
-  // Skip injected context from memory recall
-  if (s.includes("<relevant-memories>")) {
-    return false;
-  }
-  // Skip system-generated content
-  if (s.startsWith("<") && s.includes("</")) {
-    return false;
-  }
-  // Skip agent summary responses (contain markdown formatting)
-  if (s.includes("**") && s.includes("\n-")) {
-    return false;
-  }
-  // Skip emoji-heavy responses (likely agent output)
-  const emojiCount = (s.match(/[\u{1F300}-\u{1F9FF}]/gu) || []).length;
-  if (emojiCount > 3) {
-    return false;
-  }
-  // Exclude obvious memory-management prompts
-  if (CAPTURE_EXCLUDE_PATTERNS.some((r) => r.test(s))) return false;
-
-  return MEMORY_TRIGGERS.some((r) => r.test(s));
-}
-
-export function detectCategory(text: string): "preference" | "fact" | "decision" | "entity" | "other" {
-  const lower = text.toLowerCase();
-  if (/prefer|radši|like|love|hate|want|偏好|喜歡|喜欢|討厭|讨厌|不喜歡|不喜欢|愛用|爱用|習慣|习惯/i.test(lower)) {
-    return "preference";
-  }
-  if (/rozhodli|decided|we decided|will use|we will use|we'?ll use|switch(ed)? to|migrate(d)? to|going forward|from now on|budeme|決定|决定|選擇了|选择了|改用|換成|换成|以後用|以后用|規則|流程|SOP/i.test(lower)) {
-    return "decision";
-  }
-  if (/\+\d{10,}|@[\w.-]+\.\w+|is called|jmenuje se|我的\S+是|叫我|稱呼|称呼/i.test(lower)) {
-    return "entity";
-  }
-  if (/\b(is|are|has|have|je|má|jsou)\b|總是|总是|從不|从不|一直|每次都|老是/i.test(lower)) {
-    return "fact";
-  }
-  return "other";
 }
 
 function sanitizeForContext(text: string): string {
@@ -314,7 +234,7 @@ const memoryLanceDBProPlugin = {
     // Parse and validate configuration
     const config = parsePluginConfig(api.pluginConfig);
 
-    const resolvedDbPath = api.resolvePath(config.dbPath || getDefaultDbPath());
+    const resolvedDbPath = validateStoragePath(api.resolvePath(config.dbPath || getDefaultDbPath()));
     const vectorDim = getVectorDimensions(
       config.embedding.model || "text-embedding-3-small",
       config.embedding.dimensions
@@ -331,11 +251,18 @@ const memoryLanceDBProPlugin = {
       taskQuery: config.embedding.taskQuery,
       taskPassage: config.embedding.taskPassage,
       normalized: config.embedding.normalized,
+      chunking: config.embedding.chunking,
     });
     const retriever = createRetriever(store, embedder, {
       ...DEFAULT_RETRIEVAL_CONFIG,
       ...config.retrieval,
     });
+    const accessTracker = new AccessTracker({
+      store,
+      logger: api.logger,
+      debounceMs: 5_000,
+    });
+    retriever.setAccessTracker(accessTracker);
     const scopeManager = createScopeManager(config.scopes);
     const migrator = createMigrator(store);
 
@@ -439,71 +366,22 @@ const memoryLanceDBProPlugin = {
           const agentId = ctx?.agentId || "main";
           const defaultScope = scopeManager.getDefaultScope(agentId);
 
-          // Extract text content from messages
-          const texts: string[] = [];
-          for (const msg of event.messages) {
-            if (!msg || typeof msg !== "object") {
-              continue;
-            }
-            const msgObj = msg as Record<string, unknown>;
-
-            const role = msgObj.role;
-            const captureAssistant = config.captureAssistant === true;
-            if (role !== "user" && !(captureAssistant && role === "assistant")) {
-              continue;
-            }
-
-            const content = msgObj.content;
-
-            if (typeof content === "string") {
-              texts.push(content);
-              continue;
-            }
-
-            if (Array.isArray(content)) {
-              for (const block of content) {
-                if (
-                  block &&
-                  typeof block === "object" &&
-                  "type" in block &&
-                  (block as Record<string, unknown>).type === "text" &&
-                  "text" in block &&
-                  typeof (block as Record<string, unknown>).text === "string"
-                ) {
-                  texts.push((block as Record<string, unknown>).text as string);
-                }
-              }
-            }
-          }
-
-          // Filter for capturable content
-          const toCapture = texts.filter((text) => text && shouldCapture(text));
-          if (toCapture.length === 0) {
+          const candidates = extractAutoCaptureCandidates(event.messages, {
+            captureAssistant: config.captureAssistant === true,
+          });
+          if (candidates.length === 0) {
             return;
           }
 
-          // Store each capturable piece (limit to 3 per conversation)
-          let stored = 0;
-          for (const text of toCapture.slice(0, 3)) {
-            const category = detectCategory(text);
-            const vector = await embedder.embedPassage(text);
-
-            // Check for duplicates using raw vector similarity (bypasses importance/recency weighting)
-            const existing = await store.vectorSearch(vector, 1, 0.1, [defaultScope]);
-
-            if (existing.length > 0 && existing[0].score > 0.95) {
-              continue;
-            }
-
-            await store.store({
-              text,
-              vector,
-              importance: 0.7,
-              category,
-              scope: defaultScope,
-            });
-            stored++;
-          }
+          const storedEntries = await storeAutoCaptureCandidates({
+            candidates,
+            store,
+            embedder,
+            scope: defaultScope,
+            importance: 0.7,
+            limit: 3,
+          });
+          const stored = storedEntries.length;
 
           if (stored > 0) {
             api.logger.info(
@@ -707,7 +585,13 @@ const memoryLanceDBProPlugin = {
         setTimeout(() => void runBackup(), 60_000); // 1 min after start
         backupTimer = setInterval(() => void runBackup(), BACKUP_INTERVAL_MS);
       },
-      stop: () => {
+      stop: async () => {
+        try {
+          await accessTracker.flush();
+        } catch (err) {
+          api.logger.warn("memory-lancedb-pro: access tracker flush failed on stop", err);
+        }
+        accessTracker.destroy();
         if (backupTimer) {
           clearInterval(backupTimer);
           backupTimer = null;
@@ -750,6 +634,7 @@ function parsePluginConfig(value: unknown): PluginConfig {
       taskQuery: typeof embedding.taskQuery === "string" ? embedding.taskQuery : undefined,
       taskPassage: typeof embedding.taskPassage === "string" ? embedding.taskPassage : undefined,
       normalized: typeof embedding.normalized === "boolean" ? embedding.normalized : undefined,
+      chunking: embedding.chunking !== false,
     },
     dbPath: typeof cfg.dbPath === "string" ? cfg.dbPath : undefined,
     autoCapture: cfg.autoCapture !== false,

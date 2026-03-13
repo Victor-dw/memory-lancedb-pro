@@ -6,6 +6,11 @@
 import type { MemoryStore, MemorySearchResult } from "./store.js";
 import type { Embedder } from "./embedder.js";
 import { filterNoise } from "./noise-filter.js";
+import {
+  AccessTracker,
+  parseAccessMetadata,
+  computeEffectiveHalfLife,
+} from "./access-tracker.js";
 
 // ============================================================================
 // Types & Configuration
@@ -59,6 +64,8 @@ export interface RetrievalConfig {
    * Set 0 to disable. (default: 60)
    */
   timeDecayHalfLifeDays: number;
+  reinforcementFactor: number;
+  maxHalfLifeMultiplier: number;
 }
 
 export interface RetrievalContext {
@@ -66,6 +73,7 @@ export interface RetrievalContext {
   limit: number;
   scopeFilter?: string[];
   category?: string;
+  source?: "manual" | "auto-recall";
 }
 
 export interface RetrievalResult extends MemorySearchResult {
@@ -96,6 +104,8 @@ export const DEFAULT_RETRIEVAL_CONFIG: RetrievalConfig = {
   lengthNormAnchor: 500,
   hardMinScore: 0.35,
   timeDecayHalfLifeDays: 60,
+  reinforcementFactor: 0.5,
+  maxHalfLifeMultiplier: 3,
 };
 
 // ============================================================================
@@ -261,23 +271,34 @@ function cosineSimilarity(a: number[], b: number[]): number {
 // ============================================================================
 
 export class MemoryRetriever {
+  private accessTracker: AccessTracker | null = null;
+
   constructor(
     private store: MemoryStore,
     private embedder: Embedder,
     private config: RetrievalConfig = DEFAULT_RETRIEVAL_CONFIG
   ) {}
 
+  setAccessTracker(tracker: AccessTracker): void {
+    this.accessTracker = tracker;
+  }
+
   async retrieve(context: RetrievalContext): Promise<RetrievalResult[]> {
-    const { query, limit, scopeFilter, category } = context;
+    const { query, limit, scopeFilter, category, source } = context;
     const safeLimit = clampInt(limit, 1, 20);
 
-    // For vector-only mode, use legacy behavior
+    let results: RetrievalResult[];
     if (this.config.mode === "vector" || !this.store.hasFtsSupport) {
-      return this.vectorOnlyRetrieval(query, safeLimit, scopeFilter, category);
+      results = await this.vectorOnlyRetrieval(query, safeLimit, scopeFilter, category);
+    } else {
+      results = await this.hybridRetrieval(query, safeLimit, scopeFilter, category);
     }
 
-    // Hybrid retrieval with vector + BM25 + RRF fusion
-    return this.hybridRetrieval(query, safeLimit, scopeFilter, category);
+    if (this.accessTracker && source === "manual" && results.length > 0) {
+      this.accessTracker.recordAccess(results.map((r) => r.entry.id));
+    }
+
+    return results;
   }
 
   private async vectorOnlyRetrieval(
@@ -678,8 +699,16 @@ export class MemoryRetriever {
     const decayed = results.map(r => {
       const ts = (r.entry.timestamp && r.entry.timestamp > 0) ? r.entry.timestamp : now;
       const ageDays = (now - ts) / 86_400_000;
+      const { accessCount, lastAccessedAt } = parseAccessMetadata(r.entry.metadata);
+      const effectiveHL = computeEffectiveHalfLife(
+        halfLife,
+        accessCount,
+        lastAccessedAt,
+        this.config.reinforcementFactor,
+        this.config.maxHalfLifeMultiplier,
+      );
       // floor at 0.5: even very old entries keep at least 50% of their score
-      const factor = 0.5 + 0.5 * Math.exp(-ageDays / halfLife);
+      const factor = 0.5 + 0.5 * Math.exp(-ageDays / effectiveHL);
       return {
         ...r,
         score: clamp01(r.score * factor, r.score * 0.5),

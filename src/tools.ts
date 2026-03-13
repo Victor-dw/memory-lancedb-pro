@@ -8,6 +8,14 @@ import { stringEnum } from "openclaw/plugin-sdk";
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk";
 import type { MemoryRetriever, RetrievalResult } from "./retriever.js";
 import type { MemoryStore } from "./store.js";
+import {
+  ATOMIC_MEMORY_SOURCE_KINDS,
+  ATOMIC_MEMORY_UNIT_TYPES,
+  buildAtomicMemoryMetadata,
+  describeKnowledgeUnit,
+  extractAtomicMemory,
+  type AtomicMemoryInput,
+} from "./atomic-memory.js";
 import { isNoise } from "./noise-filter.js";
 import type { MemoryScopeManager } from "./scopes.js";
 import type { Embedder } from "./embedder.js";
@@ -40,16 +48,64 @@ function clamp01(value: number, fallback = 0.7): number {
   return Math.min(1, Math.max(0, value));
 }
 
+function looksEnvironmentFact(text: string): boolean {
+  return /\b(path|shell|node|npm|pnpm|zsh|bash|launchd|gateway|workspace|env|environment|runtime|cli|curl|python|log|logs|test|tests|playwright)\b|环境|環境|路径|路徑|运行时|運行時|终端|終端|日志|日誌|测试|測試|命令/.test(text.toLowerCase());
+}
+
+function inferAtomicForStore(
+  category: string,
+  text: string,
+  confidence: number,
+): AtomicMemoryInput | undefined {
+  switch (category) {
+    case "preference":
+      return { unitType: "preference", sourceKind: "user", confidence };
+    case "decision":
+      return { unitType: "decision", sourceKind: "user", confidence };
+    case "entity":
+      return { unitType: "entity", sourceKind: "user", confidence };
+    case "fact":
+      if (looksEnvironmentFact(text)) {
+        return { unitType: "environment", sourceKind: "tool", confidence };
+      }
+      return { unitType: "fact", sourceKind: "agent", confidence };
+    default:
+      return undefined;
+  }
+}
+
+const atomicMemoryInputSchema = Type.Object(
+  {
+    unitType: Type.Optional(stringEnum(ATOMIC_MEMORY_UNIT_TYPES)),
+    sourceKind: Type.Optional(stringEnum(ATOMIC_MEMORY_SOURCE_KINDS)),
+    confidence: Type.Optional(Type.Number({ description: "Confidence score 0-1 (defaults to importance)" })),
+    sourceRef: Type.Optional(Type.String({ description: "Optional source reference for this atomic memory" })),
+    tags: Type.Optional(Type.Array(Type.String({ description: "Short keyword tag" }))),
+  },
+  { additionalProperties: false }
+);
+
+function formatAtomicBadge(metadata?: string): string {
+  const atomic = extractAtomicMemory(metadata);
+  if (!atomic) return "";
+  return `, unit=${atomic.unitType}, source=${atomic.sourceKind}, confidence=${Math.round(atomic.confidence * 100)}%`;
+}
+
 function sanitizeMemoryForSerialization(results: RetrievalResult[]) {
-  return results.map(r => ({
-    id: r.entry.id,
-    text: r.entry.text,
-    category: r.entry.category,
-    scope: r.entry.scope,
-    importance: r.entry.importance,
-    score: r.score,
-    sources: r.sources,
-  }));
+  return results.map((r) => {
+    const atomic = extractAtomicMemory(r.entry.metadata);
+    return {
+      id: r.entry.id,
+      text: r.entry.text,
+      category: r.entry.category,
+      scope: r.entry.scope,
+      importance: r.entry.importance,
+      score: r.score,
+      sources: r.sources,
+      ...(atomic ? { atomic } : {}),
+      knowledgeUnit: describeKnowledgeUnit(r.entry),
+    };
+  });
 }
 
 // ============================================================================
@@ -97,6 +153,7 @@ export function registerMemoryRecallTool(api: OpenClawPluginApi, context: ToolCo
             limit: safeLimit,
             scopeFilter,
             category,
+            source: "manual",
           });
 
           if (results.length === 0) {
@@ -113,15 +170,18 @@ export function registerMemoryRecallTool(api: OpenClawPluginApi, context: ToolCo
               if (r.sources.bm25) sources.push("BM25");
               if (r.sources.reranked) sources.push("reranked");
 
-              return `${i + 1}. [${r.entry.id}] [${r.entry.category}:${r.entry.scope}] ${r.entry.text} (${(r.score * 100).toFixed(0)}%${sources.length > 0 ? `, ${sources.join('+')}` : ''})`;
+              return `${i + 1}. [${r.entry.id}] [${r.entry.category}:${r.entry.scope}] ${r.entry.text} (${(r.score * 100).toFixed(0)}%${sources.length > 0 ? `, ${sources.join('+')}` : ''}${formatAtomicBadge(r.entry.metadata)})`;
             })
             .join("\n");
+
+          const serializedMemories = sanitizeMemoryForSerialization(results);
 
           return {
             content: [{ type: "text", text: `Found ${results.length} memories:\n\n${text}` }],
             details: {
               count: results.length,
-              memories: sanitizeMemoryForSerialization(results),
+              memories: serializedMemories,
+              knowledgeUnits: serializedMemories.map((memory) => memory.knowledgeUnit),
               query,
               scopes: scopeFilter,
               retrievalMode: context.retriever.getConfig().mode,
@@ -150,6 +210,7 @@ export function registerMemoryStoreTool(api: OpenClawPluginApi, context: ToolCon
         importance: Type.Optional(Type.Number({ description: "Importance score 0-1 (default: 0.7)" })),
         category: Type.Optional(stringEnum(MEMORY_CATEGORIES)),
         scope: Type.Optional(Type.String({ description: "Memory scope (optional, defaults to agent scope)" })),
+        atomic: Type.Optional(atomicMemoryInputSchema),
       }),
       async execute(_toolCallId, params) {
         const {
@@ -157,11 +218,13 @@ export function registerMemoryStoreTool(api: OpenClawPluginApi, context: ToolCon
           importance = 0.7,
           category = "other",
           scope,
+          atomic,
         } = params as {
           text: string;
           importance?: number;
           category?: string;
           scope?: string;
+          atomic?: AtomicMemoryInput;
         };
 
         try {
@@ -204,9 +267,19 @@ export function registerMemoryStoreTool(api: OpenClawPluginApi, context: ToolCon
                 existingText: existing[0].entry.text,
                 existingScope: existing[0].entry.scope,
                 similarity: existing[0].score,
+                existingKnowledgeUnit: describeKnowledgeUnit(existing[0].entry),
               },
             };
           }
+
+          const inferredAtomic = inferAtomicForStore(category, text, safeImportance);
+          const effectiveAtomic = atomic ?? inferredAtomic;
+          const metadata = effectiveAtomic
+            ? buildAtomicMemoryMetadata(category, {
+                ...effectiveAtomic,
+                confidence: effectiveAtomic.confidence ?? safeImportance,
+              })
+            : undefined;
 
           const entry = await context.store.store({
             text,
@@ -214,7 +287,11 @@ export function registerMemoryStoreTool(api: OpenClawPluginApi, context: ToolCon
             importance: safeImportance,
             category: category as any,
             scope: targetScope,
+            ...(metadata ? { metadata } : {}),
           });
+
+          const atomicMemory = extractAtomicMemory(entry.metadata);
+          const knowledgeUnit = describeKnowledgeUnit(entry);
 
           return {
             content: [{ type: "text", text: `Stored: "${text.slice(0, 100)}${text.length > 100 ? '...' : ''}" in scope '${targetScope}'` }],
@@ -224,6 +301,8 @@ export function registerMemoryStoreTool(api: OpenClawPluginApi, context: ToolCon
               scope: entry.scope,
               category: entry.category,
               importance: entry.importance,
+              ...(atomicMemory ? { atomic: atomicMemory } : {}),
+              knowledgeUnit,
             },
           };
         } catch (error) {
@@ -358,19 +437,21 @@ export function registerMemoryUpdateTool(api: OpenClawPluginApi, context: ToolCo
         text: Type.Optional(Type.String({ description: "New text content (triggers re-embedding)" })),
         importance: Type.Optional(Type.Number({ description: "New importance score 0-1" })),
         category: Type.Optional(stringEnum(MEMORY_CATEGORIES)),
+        atomic: Type.Optional(atomicMemoryInputSchema),
       }),
       async execute(_toolCallId, params) {
-        const { memoryId, text, importance, category } = params as {
+        const { memoryId, text, importance, category, atomic } = params as {
           memoryId: string;
           text?: string;
           importance?: number;
           category?: string;
+          atomic?: AtomicMemoryInput;
         };
 
         try {
-          if (!text && importance === undefined && !category) {
+          if (!text && importance === undefined && !category && !atomic) {
             return {
-              content: [{ type: "text", text: "Nothing to update. Provide at least one of: text, importance, category." }],
+              content: [{ type: "text", text: "Nothing to update. Provide at least one of: text, importance, category, atomic." }],
               details: { error: "no_updates" },
             };
           }
@@ -419,11 +500,34 @@ export function registerMemoryUpdateTool(api: OpenClawPluginApi, context: ToolCo
             newVector = await context.embedder.embedPassage(text);
           }
 
+          const current = atomic ? await context.store.getById(resolvedId, scopeFilter) : null;
+          if (atomic && !current) {
+            return {
+              content: [{ type: "text", text: `Memory ${resolvedId.slice(0, 8)}... not found or access denied.` }],
+              details: { error: "not_found", id: resolvedId },
+            };
+          }
+
           const updates: Record<string, any> = {};
+          const fieldsUpdated: string[] = [];
           if (text) updates.text = text;
+          if (text) fieldsUpdated.push("text");
           if (newVector) updates.vector = newVector;
-          if (importance !== undefined) updates.importance = clamp01(importance, 0.7);
-          if (category) updates.category = category;
+          if (importance !== undefined) {
+            updates.importance = clamp01(importance, 0.7);
+            fieldsUpdated.push("importance");
+          }
+          if (category) {
+            updates.category = category;
+            fieldsUpdated.push("category");
+          }
+          if (atomic && current) {
+            const metadata = buildAtomicMemoryMetadata(category ?? current.category, atomic, current.metadata);
+            if (metadata) {
+              updates.metadata = metadata;
+              fieldsUpdated.push("atomic");
+            }
+          }
 
           const updated = await context.store.update(resolvedId, updates, scopeFilter);
 
@@ -434,6 +538,8 @@ export function registerMemoryUpdateTool(api: OpenClawPluginApi, context: ToolCo
             };
           }
 
+          const atomicMemory = extractAtomicMemory(updated.metadata);
+          const knowledgeUnit = describeKnowledgeUnit(updated);
           return {
             content: [{ type: "text", text: `Updated memory ${updated.id.slice(0, 8)}...: "${updated.text.slice(0, 80)}${updated.text.length > 80 ? '...' : ''}"` }],
             details: {
@@ -442,7 +548,9 @@ export function registerMemoryUpdateTool(api: OpenClawPluginApi, context: ToolCo
               scope: updated.scope,
               category: updated.category,
               importance: updated.importance,
-              fieldsUpdated: Object.keys(updates),
+              ...(atomicMemory ? { atomic: atomicMemory } : {}),
+              knowledgeUnit,
+              fieldsUpdated,
             },
           };
         } catch (error) {
@@ -494,6 +602,7 @@ export function registerMemoryStatsTool(api: OpenClawPluginApi, context: ToolCon
           const text = [
             `Memory Statistics:`,
             `• Total memories: ${stats.totalCount}`,
+            `• Atomic memories: ${stats.atomicCount}`,
             `• Available scopes: ${scopeManagerStats.totalScopes}`,
             `• Retrieval mode: ${retrievalConfig.mode}`,
             `• FTS support: ${context.store.hasFtsSupport ? 'Yes' : 'No'}`,
@@ -503,6 +612,16 @@ export function registerMemoryStatsTool(api: OpenClawPluginApi, context: ToolCon
             ``,
             `Memories by category:`,
             ...Object.entries(stats.categoryCounts).map(([c, count]) => `  • ${c}: ${count}`),
+            ``,
+            `Atomic memories by unit type:`,
+            ...(Object.keys(stats.atomicUnitTypeCounts).length > 0
+              ? Object.entries(stats.atomicUnitTypeCounts).map(([c, count]) => `  • ${c}: ${count}`)
+              : [`  • none`]),
+            ``,
+            `Atomic memories by source kind:`,
+            ...(Object.keys(stats.atomicSourceKindCounts).length > 0
+              ? Object.entries(stats.atomicSourceKindCounts).map(([c, count]) => `  • ${c}: ${count}`)
+              : [`  • none`]),
           ].join('\n');
 
           return {
@@ -583,22 +702,30 @@ export function registerMemoryListTool(api: OpenClawPluginApi, context: ToolCont
           const text = entries
             .map((entry, i) => {
               const date = new Date(entry.timestamp).toISOString().split('T')[0];
-              return `${safeOffset + i + 1}. [${entry.id}] [${entry.category}:${entry.scope}] ${entry.text.slice(0, 100)}${entry.text.length > 100 ? '...' : ''} (${date})`;
+              return `${safeOffset + i + 1}. [${entry.id}] [${entry.category}:${entry.scope}] ${entry.text.slice(0, 100)}${entry.text.length > 100 ? '...' : ''} (${date}${formatAtomicBadge(entry.metadata)})`;
             })
             .join('\n');
+
+          const memories = entries.map((entry) => {
+            const atomic = extractAtomicMemory(entry.metadata);
+            return {
+              id: entry.id,
+              text: entry.text,
+              category: entry.category,
+              scope: entry.scope,
+              importance: entry.importance,
+              timestamp: entry.timestamp,
+              ...(atomic ? { atomic } : {}),
+              knowledgeUnit: describeKnowledgeUnit(entry),
+            };
+          });
 
           return {
             content: [{ type: "text", text: `Recent memories (showing ${entries.length}):\n\n${text}` }],
             details: {
               count: entries.length,
-              memories: entries.map(e => ({
-                id: e.id,
-                text: e.text,
-                category: e.category,
-                scope: e.scope,
-                importance: e.importance,
-                timestamp: e.timestamp,
-              })),
+              memories,
+              knowledgeUnits: memories.map((memory) => memory.knowledgeUnit),
               filters: { scope, category, limit: safeLimit, offset: safeOffset },
             },
           };

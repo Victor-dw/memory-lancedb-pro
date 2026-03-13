@@ -9,6 +9,7 @@
 
 import OpenAI from "openai";
 import { createHash } from "node:crypto";
+import { smartChunk } from "./chunker.js";
 
 // ============================================================================
 // Embedding Cache (LRU with TTL)
@@ -94,6 +95,8 @@ export interface EmbeddingConfig {
   taskPassage?: string;
   /** Optional flag to request normalized embeddings (provider-dependent, e.g. Jina v5) */
   normalized?: boolean;
+  /** Enable automatic chunking for long documents after context-length failures. */
+  chunking?: boolean;
 }
 
 // Known embedding model dimensions
@@ -127,6 +130,110 @@ function resolveEnvVars(value: string): string {
   });
 }
 
+function getErrorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function getErrorStatus(error: unknown): number | undefined {
+  if (!error || typeof error !== "object") return undefined;
+  const err = error as Record<string, any>;
+  if (typeof err.status === "number") return err.status;
+  if (typeof err.statusCode === "number") return err.statusCode;
+  if (err.error && typeof err.error === "object") {
+    if (typeof err.error.status === "number") return err.error.status;
+    if (typeof err.error.statusCode === "number") return err.error.statusCode;
+  }
+  return undefined;
+}
+
+function getErrorCode(error: unknown): string | undefined {
+  if (!error || typeof error !== "object") return undefined;
+  const err = error as Record<string, any>;
+  if (typeof err.code === "string") return err.code;
+  if (err.error && typeof err.error === "object" && typeof err.error.code === "string") {
+    return err.error.code;
+  }
+  return undefined;
+}
+
+function getProviderLabel(baseURL: string | undefined, model: string): string {
+  const base = baseURL || "";
+  if (base) {
+    if (/api\.jina\.ai/i.test(base)) return "Jina";
+    if (/localhost:11434|127\.0\.0\.1:11434|\/ollama\b/i.test(base)) return "Ollama";
+    if (/api\.openai\.com/i.test(base)) return "OpenAI";
+    try {
+      return new URL(base).host;
+    } catch {
+      return base;
+    }
+  }
+  if (/^jina-/i.test(model)) return "Jina";
+  return "embedding provider";
+}
+
+function isAuthError(error: unknown): boolean {
+  const status = getErrorStatus(error);
+  if (status === 401 || status === 403) return true;
+  const code = getErrorCode(error);
+  if (code && /invalid.*key|auth|forbidden|unauthorized/i.test(code)) return true;
+  const msg = getErrorMessage(error);
+  return /\b401\b|\b403\b|invalid api key|api key expired|expired api key|forbidden|unauthorized|authentication failed|access denied/i.test(msg);
+}
+
+function isNetworkError(error: unknown): boolean {
+  const code = getErrorCode(error);
+  if (code && /ECONNREFUSED|ECONNRESET|ENOTFOUND|EHOSTUNREACH|ETIMEDOUT/i.test(code)) return true;
+  const msg = getErrorMessage(error);
+  return /ECONNREFUSED|ECONNRESET|ENOTFOUND|EHOSTUNREACH|ETIMEDOUT|fetch failed|network error|socket hang up|connection refused|getaddrinfo/i.test(msg);
+}
+
+function isContextLengthError(error: unknown): boolean {
+  const status = getErrorStatus(error);
+  if (status === 400 || status === 413) {
+    const msg = getErrorMessage(error);
+    if (/context|too long|exceed|length|token/i.test(msg)) return true;
+  }
+  return /context|too long|exceed|length|token/i.test(getErrorMessage(error));
+}
+
+function formatEmbeddingProviderError(
+  error: unknown,
+  opts: { baseURL?: string; model: string; mode?: "single" | "batch" },
+): string {
+  const raw = getErrorMessage(error).trim();
+  if (
+    raw.startsWith("Embedding provider authentication failed") ||
+    raw.startsWith("Embedding provider unreachable") ||
+    raw.startsWith("Failed to generate embedding from ") ||
+    raw.startsWith("Failed to generate batch embeddings from ")
+  ) {
+    return raw;
+  }
+
+  const status = getErrorStatus(error);
+  const code = getErrorCode(error);
+  const provider = getProviderLabel(opts.baseURL, opts.model);
+  const detail = raw.length > 0 ? raw : "unknown error";
+  const suffix = [status, code].filter(Boolean).join(" ");
+  const detailText = suffix ? `${suffix}: ${detail}` : detail;
+  const genericPrefix =
+    opts.mode === "batch"
+      ? `Failed to generate batch embeddings from ${provider}: `
+      : `Failed to generate embedding from ${provider}: `;
+
+  if (isAuthError(error)) {
+    return `Embedding provider authentication failed (${detailText}). Check embedding.apiKey and endpoint for ${provider}.`;
+  }
+
+  if (isNetworkError(error)) {
+    const endpointHint = opts.baseURL ? ` at ${opts.baseURL}` : "";
+    return `Embedding provider unreachable (${detailText}). Verify the endpoint is reachable${endpointHint} and model "${opts.model}" exists.`;
+  }
+
+  return `${genericPrefix}${detailText}`;
+}
+
 export function getVectorDimensions(model: string, overrideDims?: number): number {
   if (overrideDims && overrideDims > 0) {
     return overrideDims;
@@ -152,9 +259,11 @@ export class Embedder {
   private readonly _cache: EmbeddingCache;
 
   private readonly _model: string;
+  private readonly _baseURL?: string;
   private readonly _taskQuery?: string;
   private readonly _taskPassage?: string;
   private readonly _normalized?: boolean;
+  private readonly _autoChunk: boolean;
 
   /** Optional requested dimensions to pass through to the embedding provider (OpenAI-compatible). */
   private readonly _requestDimensions?: number;
@@ -164,10 +273,12 @@ export class Embedder {
     const resolvedApiKey = resolveEnvVars(config.apiKey);
 
     this._model = config.model;
+    this._baseURL = config.baseURL;
     this._taskQuery = config.taskQuery;
     this._taskPassage = config.taskPassage;
     this._normalized = config.normalized;
     this._requestDimensions = config.dimensions;
+    this._autoChunk = config.chunking !== false;
 
     this.client = new OpenAI({
       apiKey: resolvedApiKey,
@@ -273,10 +384,36 @@ export class Embedder {
       this._cache.set(text, task, embedding);
       return embedding;
     } catch (error) {
-      if (error instanceof Error) {
-        throw new Error(`Failed to generate embedding: ${error.message}`, { cause: error });
+      if (isContextLengthError(error) && this._autoChunk) {
+        try {
+          const chunkResult = smartChunk(text, this._model);
+          if (chunkResult.chunks.length === 0) {
+            throw new Error("Chunker produced no chunks");
+          }
+
+          const embeddings = await Promise.all(chunkResult.chunks.map((chunk) => this.embedSingle(chunk, task)));
+          const avgEmbedding = embeddings.reduce(
+            (sum, emb) => {
+              for (let i = 0; i < emb.length; i++) {
+                sum[i] += emb[i];
+              }
+              return sum;
+            },
+            new Array(this.dimensions).fill(0)
+          );
+          const finalEmbedding = avgEmbedding.map((v) => v / embeddings.length);
+          this._cache.set(text, task, finalEmbedding);
+          return finalEmbedding;
+        } catch {
+          // Fall through to the original provider-facing error below.
+        }
       }
-      throw new Error(`Failed to generate embedding: ${String(error)}`);
+      const friendly = formatEmbeddingProviderError(error, {
+        baseURL: this._baseURL,
+        model: this._model,
+        mode: "single",
+      });
+      throw new Error(friendly, { cause: error instanceof Error ? error : undefined });
     }
   }
 
@@ -326,10 +463,52 @@ export class Embedder {
 
       return results;
     } catch (error) {
-      if (error instanceof Error) {
-        throw new Error(`Failed to generate batch embeddings: ${error.message}`, { cause: error });
+      if (isContextLengthError(error) && this._autoChunk) {
+        try {
+          const chunkResults = await Promise.all(
+            validTexts.map(async (text, idx) => {
+              const chunkResult = smartChunk(text, this._model);
+              if (chunkResult.chunks.length === 0) {
+                throw new Error("Chunker produced no chunks");
+              }
+
+              const embeddings = await Promise.all(
+                chunkResult.chunks.map((chunk) => this.embedSingle(chunk, task))
+              );
+              const avgEmbedding = embeddings.reduce(
+                (sum, emb) => {
+                  for (let i = 0; i < emb.length; i++) {
+                    sum[i] += emb[i];
+                  }
+                  return sum;
+                },
+                new Array(this.dimensions).fill(0)
+              );
+              const finalEmbedding = avgEmbedding.map((v) => v / embeddings.length);
+              this._cache.set(text, task, finalEmbedding);
+              return { embedding: finalEmbedding, index: validIndices[idx] };
+            })
+          );
+
+          const results: number[][] = new Array(texts.length);
+          chunkResults.forEach(({ embedding, index }) => {
+            this.validateEmbedding(embedding);
+            results[index] = embedding;
+          });
+          for (let i = 0; i < texts.length; i++) {
+            if (!results[i]) results[i] = [];
+          }
+          return results;
+        } catch {
+          // Fall through to the original provider-facing error below.
+        }
       }
-      throw new Error(`Failed to generate batch embeddings: ${String(error)}`);
+      const friendly = formatEmbeddingProviderError(error, {
+        baseURL: this._baseURL,
+        model: this._model,
+        mode: "batch",
+      });
+      throw new Error(friendly, { cause: error instanceof Error ? error : undefined });
     }
   }
 

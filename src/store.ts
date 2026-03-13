@@ -4,6 +4,16 @@
 
 import type * as LanceDB from "@lancedb/lancedb";
 import { randomUUID } from "node:crypto";
+import {
+  existsSync,
+  accessSync,
+  constants,
+  mkdirSync,
+  realpathSync,
+  lstatSync,
+} from "node:fs";
+import { dirname } from "node:path";
+import { extractAtomicMemory } from "./atomic-memory.js";
 
 // ============================================================================
 // Types
@@ -60,6 +70,57 @@ function escapeSqlLiteral(value: string): string {
   return value.replace(/'/g, "''");
 }
 
+export function validateStoragePath(dbPath: string): string {
+  let resolvedPath = dbPath;
+
+  try {
+    const stats = lstatSync(dbPath);
+    if (stats.isSymbolicLink()) {
+      try {
+        resolvedPath = realpathSync(dbPath);
+      } catch (err: any) {
+        throw new Error(
+          `dbPath "${dbPath}" is a symlink whose target does not exist.\n` +
+          `  Fix: Create the target directory, or update the symlink to point to a valid path.\n` +
+          `  Details: ${err.code || ""} ${err.message}`,
+        );
+      }
+    }
+  } catch (err: any) {
+    if (err?.code === "ENOENT") {
+      // Missing path is fine; it will be created below.
+    } else if (typeof err?.message === "string" && err.message.includes("symlink whose target does not exist")) {
+      throw err;
+    }
+  }
+
+  if (!existsSync(resolvedPath)) {
+    try {
+      mkdirSync(resolvedPath, { recursive: true });
+    } catch (err: any) {
+      throw new Error(
+        `Failed to create dbPath directory "${resolvedPath}".\n` +
+        `  Fix: Ensure the parent directory "${dirname(resolvedPath)}" exists and is writable,\n` +
+        `       or create it manually: mkdir -p "${resolvedPath}"\n` +
+        `  Details: ${err.code || ""} ${err.message}`,
+      );
+    }
+  }
+
+  try {
+    accessSync(resolvedPath, constants.W_OK);
+  } catch (err: any) {
+    throw new Error(
+      `dbPath directory "${resolvedPath}" is not writable.\n` +
+      `  Fix: Check permissions with: ls -la "${dirname(resolvedPath)}"\n` +
+      `       Or grant write access: chmod u+w "${resolvedPath}"\n` +
+      `  Details: ${err.code || ""} ${err.message}`,
+    );
+  }
+
+  return resolvedPath;
+}
+
 // ============================================================================
 // Memory Store
 // ============================================================================
@@ -95,7 +156,17 @@ export class MemoryStore {
 
   private async doInitialize(): Promise<void> {
     const lancedb = await loadLanceDB();
-    const db = await lancedb.connect(this.config.dbPath);
+    let db: LanceDB.Connection;
+    try {
+      db = await lancedb.connect(this.config.dbPath);
+    } catch (err: any) {
+      const code = err.code || "";
+      const message = err.message || String(err);
+      throw new Error(
+        `Failed to open LanceDB at "${this.config.dbPath}": ${code} ${message}\n` +
+        `  Fix: Verify the path exists and is writable. Check parent directory permissions.`,
+      );
+    }
     let table: LanceDB.Table;
 
     // Idempotent table init: try openTable first, create only if missing,
@@ -435,7 +506,10 @@ export class MemoryStore {
   async stats(scopeFilter?: string[]): Promise<{
     totalCount: number;
     scopeCounts: Record<string, number>;
-    categoryCounts: Record<string, number>
+    categoryCounts: Record<string, number>;
+    atomicCount: number;
+    atomicUnitTypeCounts: Record<string, number>;
+    atomicSourceKindCounts: Record<string, number>;
   }> {
     await this.ensureInitialized();
 
@@ -448,34 +522,41 @@ export class MemoryStore {
       query = query.where(`((${scopeConditions}) OR scope IS NULL)`);
     }
 
-    const results = await query.select(["scope", "category"]).toArray();
+    const results = await query.select(["scope", "category", "metadata"]).toArray();
 
     const scopeCounts: Record<string, number> = {};
     const categoryCounts: Record<string, number> = {};
+    const atomicUnitTypeCounts: Record<string, number> = {};
+    const atomicSourceKindCounts: Record<string, number> = {};
+    let atomicCount = 0;
 
     for (const row of results) {
       const scope = (row.scope as string | undefined) ?? "global";
       const category = row.category as string;
+      const atomic = extractAtomicMemory((row.metadata as string) || "{}");
 
       scopeCounts[scope] = (scopeCounts[scope] || 0) + 1;
       categoryCounts[category] = (categoryCounts[category] || 0) + 1;
+      if (atomic) {
+        atomicCount += 1;
+        atomicUnitTypeCounts[atomic.unitType] = (atomicUnitTypeCounts[atomic.unitType] || 0) + 1;
+        atomicSourceKindCounts[atomic.sourceKind] = (atomicSourceKindCounts[atomic.sourceKind] || 0) + 1;
+      }
     }
 
     return {
       totalCount: results.length,
       scopeCounts,
       categoryCounts,
+      atomicCount,
+      atomicUnitTypeCounts,
+      atomicSourceKindCounts,
     };
   }
 
-  async update(
-    id: string,
-    updates: { text?: string; vector?: number[]; importance?: number; category?: MemoryEntry["category"]; metadata?: string },
-    scopeFilter?: string[]
-  ): Promise<MemoryEntry | null> {
+  async getById(id: string, scopeFilter?: string[]): Promise<MemoryEntry | null> {
     await this.ensureInitialized();
 
-    // Support both full UUID and short prefix (8+ hex chars), same as delete()
     const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
     const prefixRegex = /^[0-9a-f]{8,}$/i;
     const isFullId = uuidRegex.test(id);
@@ -490,8 +571,11 @@ export class MemoryStore {
       const safeId = escapeSqlLiteral(id);
       rows = await this.table!.query().where(`id = '${safeId}'`).limit(1).toArray();
     } else {
-      // Prefix match
-      const all = await this.table!.query().select(["id", "text", "vector", "category", "scope", "importance", "timestamp", "metadata"]).limit(1000).toArray();
+      const all = await this.table!
+        .query()
+        .select(["id", "text", "vector", "category", "scope", "importance", "timestamp", "metadata"])
+        .limit(1000)
+        .toArray();
       rows = all.filter((r: any) => (r.id as string).startsWith(id));
       if (rows.length > 1) {
         throw new Error(`Ambiguous prefix "${id}" matches ${rows.length} memories. Use a longer prefix or full ID.`);
@@ -502,26 +586,45 @@ export class MemoryStore {
 
     const row = rows[0];
     const rowScope = (row.scope as string | undefined) ?? "global";
-
-    // Check scope permissions
     if (scopeFilter && scopeFilter.length > 0 && !scopeFilter.includes(rowScope)) {
       throw new Error(`Memory ${id} is outside accessible scopes`);
     }
 
+    return {
+      id: row.id as string,
+      text: row.text as string,
+      vector: Array.from(row.vector as Iterable<number>),
+      category: row.category as MemoryEntry["category"],
+      scope: rowScope,
+      importance: Number(row.importance),
+      timestamp: Number(row.timestamp),
+      metadata: (row.metadata as string) || "{}",
+    };
+  }
+
+  async update(
+    id: string,
+    updates: { text?: string; vector?: number[]; importance?: number; category?: MemoryEntry["category"]; metadata?: string },
+    scopeFilter?: string[]
+  ): Promise<MemoryEntry | null> {
+    await this.ensureInitialized();
+    const current = await this.getById(id, scopeFilter);
+    if (!current) return null;
+
     // Build updated entry, preserving original timestamp
     const updated: MemoryEntry = {
-      id: row.id as string,
-      text: updates.text ?? (row.text as string),
-      vector: updates.vector ?? (Array.from(row.vector as Iterable<number>)),
-      category: updates.category ?? (row.category as MemoryEntry["category"]),
-      scope: rowScope,
-      importance: updates.importance ?? Number(row.importance),
-      timestamp: Number(row.timestamp), // preserve original
-      metadata: updates.metadata ?? ((row.metadata as string) || "{}"),
+      id: current.id,
+      text: updates.text ?? current.text,
+      vector: updates.vector ?? current.vector,
+      category: updates.category ?? current.category,
+      scope: current.scope,
+      importance: updates.importance ?? current.importance,
+      timestamp: current.timestamp,
+      metadata: updates.metadata ?? (current.metadata || "{}"),
     };
 
     // LanceDB doesn't support in-place update; delete + re-add
-    const resolvedId = escapeSqlLiteral(row.id as string);
+    const resolvedId = escapeSqlLiteral(current.id);
     await this.table!.delete(`id = '${resolvedId}'`);
     await this.table!.add([updated]);
 
