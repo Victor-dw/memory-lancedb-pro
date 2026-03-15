@@ -17,9 +17,10 @@ import { createScopeManager } from "./src/scopes.js";
 import { createMigrator } from "./src/migrate.js";
 import { registerAllMemoryTools } from "./src/tools.js";
 import { shouldSkipRetrieval } from "./src/adaptive-retrieval.js";
-import { extractAutoCaptureCandidates, storeAutoCaptureCandidates } from "./src/auto-capture.js";
+import { extractAutoCaptureCandidates, normalizeAndStoreAutoCaptureCandidates, storeAutoCaptureCandidates } from "./src/auto-capture.js";
 import { AccessTracker } from "./src/access-tracker.js";
 import { createMemoryCLI } from "./cli.js";
+import { createMemoryNormalizer, type NormalizerConfig } from "./src/normalizer.js";
 
 // ============================================================================
 // Configuration & Types
@@ -42,6 +43,22 @@ interface PluginConfig {
   autoRecall?: boolean;
   autoRecallMinLength?: number;
   captureAssistant?: boolean;
+  normalization?: {
+    enabled?: boolean;
+    apiKey?: string;
+    model?: string;
+    baseURL?: string;
+    temperature?: number;
+    maxTokens?: number;
+    enableThinking?: boolean;
+    timeoutMs?: number;
+    maxEntriesPerCandidate?: number;
+    fallbackMode?: "rules-then-raw" | "raw-only";
+    audit?: {
+      enabled?: boolean;
+      logPath?: string;
+    };
+  };
   retrieval?: {
     mode?: "hybrid" | "vector";
     vectorWeight?: number;
@@ -265,6 +282,9 @@ const memoryLanceDBProPlugin = {
     retriever.setAccessTracker(accessTracker);
     const scopeManager = createScopeManager(config.scopes);
     const migrator = createMigrator(store);
+    const normalizer = config.normalization?.enabled
+      ? createMemoryNormalizer(resolveNormalizerConfig(config.normalization, resolvedDbPath), api.logger)
+      : null;
 
     const pluginVersion = getPluginVersion();
 
@@ -283,6 +303,7 @@ const memoryLanceDBProPlugin = {
         store,
         scopeManager,
         embedder,
+        normalizer,
         agentId: undefined, // Will be determined at runtime from context
       },
       {
@@ -373,14 +394,25 @@ const memoryLanceDBProPlugin = {
             return;
           }
 
-          const storedEntries = await storeAutoCaptureCandidates({
-            candidates,
-            store,
-            embedder,
-            scope: defaultScope,
-            importance: 0.7,
-            limit: 3,
-          });
+          const storedEntries = normalizer
+            ? await normalizeAndStoreAutoCaptureCandidates({
+              candidates,
+              store,
+              embedder,
+              scope: defaultScope,
+              importance: 0.7,
+              limit: config.normalization?.maxEntriesPerCandidate ?? 3,
+              normalizer,
+              agentId,
+            })
+            : await storeAutoCaptureCandidates({
+              candidates,
+              store,
+              embedder,
+              scope: defaultScope,
+              importance: 0.7,
+              limit: 3,
+            });
           const stored = storedEntries.length;
 
           if (stored > 0) {
@@ -642,6 +674,9 @@ function parsePluginConfig(value: unknown): PluginConfig {
     autoRecall: cfg.autoRecall === true,
     autoRecallMinLength: parsePositiveInt(cfg.autoRecallMinLength),
     captureAssistant: cfg.captureAssistant === true,
+    normalization: typeof cfg.normalization === "object" && cfg.normalization !== null
+      ? cfg.normalization as any
+      : undefined,
     retrieval: typeof cfg.retrieval === "object" && cfg.retrieval !== null ? cfg.retrieval as any : undefined,
     scopes: typeof cfg.scopes === "object" && cfg.scopes !== null ? cfg.scopes as any : undefined,
     enableManagementTools: cfg.enableManagementTools === true,
@@ -653,6 +688,42 @@ function parsePluginConfig(value: unknown): PluginConfig {
           : undefined,
       }
       : undefined,
+  };
+}
+
+function resolveNormalizerConfig(
+  normalization: NonNullable<PluginConfig["normalization"]>,
+  resolvedDbPath: string,
+): NormalizerConfig {
+  const auditConfig = normalization.audit && typeof normalization.audit === "object" ? normalization.audit : {};
+  const auditPathRaw = typeof auditConfig.logPath === "string"
+    ? resolveEnvVars(auditConfig.logPath)
+    : join(dirname(resolvedDbPath), "normalizer-audit.jsonl");
+  const apiKey = typeof normalization.apiKey === "string" && normalization.apiKey.trim()
+    ? resolveEnvVars(normalization.apiKey)
+    : process.env.MEMORY_NORMALIZER_API_KEY || process.env.SILICONFLOW_API_KEY || "";
+
+  if (!apiKey) {
+    throw new Error("normalization.apiKey is required when normalization.enabled=true");
+  }
+
+  return {
+    enabled: normalization.enabled === true,
+    apiKey,
+    model: typeof normalization.model === "string" ? normalization.model : "Qwen/Qwen3-8B",
+    baseURL: typeof normalization.baseURL === "string"
+      ? resolveEnvVars(normalization.baseURL)
+      : "https://api.siliconflow.cn/v1/chat/completions",
+    temperature: typeof normalization.temperature === "number" ? normalization.temperature : 0.1,
+    maxTokens: parsePositiveInt(normalization.maxTokens) ?? 1200,
+    enableThinking: normalization.enableThinking === true,
+    timeoutMs: parsePositiveInt(normalization.timeoutMs) ?? 12_000,
+    maxEntriesPerCandidate: parsePositiveInt(normalization.maxEntriesPerCandidate) ?? 3,
+    fallbackMode: normalization.fallbackMode === "raw-only" ? "raw-only" : "rules-then-raw",
+    audit: {
+      enabled: auditConfig.enabled !== false,
+      logPath: auditPathRaw,
+    },
   };
 }
 

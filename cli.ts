@@ -4,8 +4,11 @@
 
 import type { Command } from "commander";
 import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import path from "node:path";
 import { describeKnowledgeUnit, extractAtomicMemory } from "./src/atomic-memory.js";
 import { buildGovernanceReport, classifyArchiveNoiseCandidate, governanceEntryLabel, type GovernanceReport, type GovernanceReportEntry } from "./src/governance-report.js";
+import type { NormalizationAuditRecord } from "./src/normalization-types.js";
 import { loadLanceDB, type MemoryEntry, type MemoryStore } from "./src/store.js";
 import type { MemoryRetriever } from "./src/retriever.js";
 import type { MemoryScopeManager } from "./src/scopes.js";
@@ -128,6 +131,29 @@ interface GovernanceReviewPacketComparison {
     verify: ReviewPacketQueueComparison;
     archive: ReviewPacketQueueComparison;
   };
+}
+
+interface NormalizationAuditSummary {
+  logPath: string;
+  totalRecords: number;
+  sourceCounts: Record<string, number>;
+  fallbackCounts: Record<string, number>;
+  candidateRoleCounts: Record<string, number>;
+  candidateCategoryCounts: Record<string, number>;
+  candidateUnitTypeCounts: Record<string, number>;
+  entryModeCounts: Record<string, number>;
+  entryCategoryCounts: Record<string, number>;
+  entryUnitTypeCounts: Record<string, number>;
+  reasonCounts: Record<string, number>;
+  errorCounts: Record<string, number>;
+  samples: Array<{
+    timestamp: number;
+    source: string;
+    fallback?: string;
+    errors?: string[];
+    candidateText: string;
+    entryTexts: string[];
+  }>;
 }
 
 // ============================================================================
@@ -587,6 +613,141 @@ function formatReviewPacketComparison(comparison: GovernanceReviewPacketComparis
   return lines.join("\n");
 }
 
+function countBy<T extends string>(target: Record<string, number>, key: T | undefined) {
+  if (!key) return;
+  target[key] = (target[key] || 0) + 1;
+}
+
+function topEntries(map: Record<string, number>, limit = 8): Array<[string, number]> {
+  return Object.entries(map).sort((a, b) => b[1] - a[1]).slice(0, limit);
+}
+
+function readNormalizationAudit(logPath: string): NormalizationAuditRecord[] {
+  try {
+    const raw = readFileSync(logPath, "utf8");
+    return raw
+      .split("\n")
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as NormalizationAuditRecord);
+  } catch {
+    return [];
+  }
+}
+
+function summarizeNormalizationAudit(logPath: string, limit = 10): NormalizationAuditSummary {
+  const records = readNormalizationAudit(logPath);
+  const sourceCounts: Record<string, number> = {};
+  const fallbackCounts: Record<string, number> = {};
+  const candidateRoleCounts: Record<string, number> = {};
+  const candidateCategoryCounts: Record<string, number> = {};
+  const candidateUnitTypeCounts: Record<string, number> = {};
+  const entryModeCounts: Record<string, number> = {};
+  const entryCategoryCounts: Record<string, number> = {};
+  const entryUnitTypeCounts: Record<string, number> = {};
+  const reasonCounts: Record<string, number> = {};
+  const errorCounts: Record<string, number> = {};
+
+  for (const record of records) {
+    countBy(sourceCounts, record.source);
+    countBy(fallbackCounts, record.fallback || "llm");
+    countBy(candidateRoleCounts, record.candidate.role);
+    countBy(candidateCategoryCounts, record.candidate.category);
+    countBy(candidateUnitTypeCounts, record.candidate.unitType);
+    for (const error of record.errors || []) countBy(errorCounts, error);
+    for (const entry of record.entries || []) {
+      countBy(entryModeCounts, entry.normalizationMode);
+      countBy(entryCategoryCounts, entry.category);
+      countBy(entryUnitTypeCounts, entry.atomic?.unitType);
+      countBy(reasonCounts, entry.reason);
+    }
+  }
+
+  const samples = records
+    .filter((record) => record.fallback || (record.errors && record.errors.length > 0))
+    .slice(-limit)
+    .reverse()
+    .map((record) => ({
+      timestamp: record.timestamp,
+      source: record.source,
+      ...(record.fallback ? { fallback: record.fallback } : {}),
+      ...(record.errors && record.errors.length > 0 ? { errors: record.errors } : {}),
+      candidateText: record.candidate.text,
+      entryTexts: (record.entries || []).map((entry) => entry.canonicalText),
+    }));
+
+  return {
+    logPath,
+    totalRecords: records.length,
+    sourceCounts,
+    fallbackCounts,
+    candidateRoleCounts,
+    candidateCategoryCounts,
+    candidateUnitTypeCounts,
+    entryModeCounts,
+    entryCategoryCounts,
+    entryUnitTypeCounts,
+    reasonCounts,
+    errorCounts,
+    samples,
+  };
+}
+
+function formatNormalizationAuditSummary(summary: NormalizationAuditSummary): string {
+  const lines = [
+    "Normalization Audit Summary:",
+    `• logPath: ${summary.logPath}`,
+    `• total records: ${summary.totalRecords}`,
+    "",
+    "By source:",
+    ...topEntries(summary.sourceCounts).map(([key, value]) => `  • ${key}: ${value}`),
+    "",
+    "Fallback / path:",
+    ...topEntries(summary.fallbackCounts).map(([key, value]) => `  • ${key}: ${value}`),
+    "",
+    "Candidate roles:",
+    ...topEntries(summary.candidateRoleCounts).map(([key, value]) => `  • ${key}: ${value}`),
+    "",
+    "Candidate categories:",
+    ...topEntries(summary.candidateCategoryCounts).map(([key, value]) => `  • ${key}: ${value}`),
+    "",
+    "Stored entry modes:",
+    ...topEntries(summary.entryModeCounts).map(([key, value]) => `  • ${key}: ${value}`),
+    "",
+    "Stored entry categories:",
+    ...topEntries(summary.entryCategoryCounts).map(([key, value]) => `  • ${key}: ${value}`),
+    "",
+    "Stored entry unit types:",
+    ...topEntries(summary.entryUnitTypeCounts).map(([key, value]) => `  • ${key}: ${value}`),
+  ];
+
+  if (Object.keys(summary.reasonCounts).length > 0) {
+    lines.push("", "Top reasons:");
+    lines.push(...topEntries(summary.reasonCounts).map(([key, value]) => `  • ${key}: ${value}`));
+  }
+
+  if (Object.keys(summary.errorCounts).length > 0) {
+    lines.push("", "Top errors:");
+    lines.push(...topEntries(summary.errorCounts).map(([key, value]) => `  • ${key}: ${value}`));
+  }
+
+  if (summary.samples.length > 0) {
+    lines.push("", "Recent fallback/error samples:");
+    for (const sample of summary.samples) {
+      lines.push(`  • ${new Date(sample.timestamp).toISOString()} [${sample.source}] ${sample.fallback || "error"}`);
+      lines.push(`    candidate: ${sample.candidateText.slice(0, 140)}${sample.candidateText.length > 140 ? "..." : ""}`);
+      if (sample.entryTexts.length > 0) {
+        lines.push(`    stored: ${sample.entryTexts[0].slice(0, 140)}${sample.entryTexts[0].length > 140 ? "..." : ""}`);
+      }
+      if (sample.errors && sample.errors.length > 0) {
+        lines.push(`    errors: ${sample.errors.join(" | ")}`);
+      }
+    }
+  }
+
+  return lines.join("\n");
+}
+
 // ============================================================================
 // CLI Command Implementations
 // ============================================================================
@@ -769,6 +930,30 @@ export function registerMemoryCLI(program: Command, context: CLIContext): void {
         }
       } catch (error) {
         console.error("Failed to get statistics:", error);
+        process.exit(1);
+      }
+    });
+
+  memory
+    .command("normalization-audit [logFile]")
+    .description("Summarize normalizer audit records to support self-maintenance")
+    .option("--limit <n>", "Number of fallback/error samples to show", "10")
+    .option("--json", "Output as JSON")
+    .action(async (logFile, options) => {
+      try {
+        const resolvedLogPath = logFile
+          ? String(logFile)
+          : path.join(homedir(), ".openclaw", "memory", "normalizer-audit.jsonl");
+        const limit = clampInt(parseInt(options.limit || "10", 10), 1, 50);
+        const summary = summarizeNormalizationAudit(resolvedLogPath, limit);
+
+        if (options.json) {
+          console.log(formatJson(summary));
+        } else {
+          console.log(formatNormalizationAuditSummary(summary));
+        }
+      } catch (error) {
+        console.error("Failed to summarize normalization audit:", error);
         process.exit(1);
       }
     });

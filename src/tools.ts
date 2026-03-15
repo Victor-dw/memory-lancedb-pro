@@ -19,6 +19,8 @@ import {
 import { isNoise } from "./noise-filter.js";
 import type { MemoryScopeManager } from "./scopes.js";
 import type { Embedder } from "./embedder.js";
+import type { createMemoryNormalizer } from "./normalizer.js";
+import type { NormalizedMemoryDraft } from "./normalization-types.js";
 
 // ============================================================================
 // Types
@@ -31,6 +33,7 @@ interface ToolContext {
   store: MemoryStore;
   scopeManager: MemoryScopeManager;
   embedder: Embedder;
+  normalizer?: ReturnType<typeof createMemoryNormalizer> | null;
   agentId?: string;
 }
 
@@ -106,6 +109,44 @@ function sanitizeMemoryForSerialization(results: RetrievalResult[]) {
       knowledgeUnit: describeKnowledgeUnit(r.entry),
     };
   });
+}
+
+async function storeDrafts(
+  drafts: NormalizedMemoryDraft[],
+  context: Pick<ToolContext, "store" | "embedder">,
+  targetScope: string,
+  defaultImportance = 0.7,
+) {
+  const stored = [];
+
+  for (const draft of drafts) {
+    const vector = await context.embedder.embedPassage(draft.canonicalText);
+    const existing = await context.store.vectorSearch(vector, 1, 0.1, [targetScope]);
+    if (existing.length > 0 && existing[0].score > 0.98) {
+      continue;
+    }
+
+    const metadata = buildAtomicMemoryMetadata(draft.category, {
+      unitType: draft.atomic.unitType,
+      sourceKind: draft.atomic.sourceKind,
+      confidence: draft.atomic.confidence ?? defaultImportance,
+      sourceRef: draft.atomic.sourceRef,
+      tags: draft.atomic.tags,
+    });
+
+    const entry = await context.store.store({
+      text: draft.canonicalText,
+      vector,
+      importance: defaultImportance,
+      category: draft.category,
+      scope: targetScope,
+      ...(metadata ? { metadata } : {}),
+    });
+
+    stored.push(entry);
+  }
+
+  return stored;
 }
 
 // ============================================================================
@@ -248,61 +289,126 @@ export function registerMemoryStoreTool(api: OpenClawPluginApi, context: ToolCon
           }
 
           const safeImportance = clamp01(importance, 0.7);
-          const vector = await context.embedder.embedPassage(text);
+          const inferredAtomic = inferAtomicForStore(category, text, safeImportance);
+          const effectiveAtomic = atomic ?? inferredAtomic;
 
-          // Check for duplicates using raw vector similarity (bypasses importance/recency weighting)
-          const existing = await context.store.vectorSearch(vector, 1, 0.1, [targetScope]);
+          if (atomic || !context.normalizer) {
+            const vector = await context.embedder.embedPassage(text);
 
-          if (existing.length > 0 && existing[0].score > 0.98) {
-            return {
-              content: [
-                {
-                  type: "text",
-                  text: `Similar memory already exists: "${existing[0].entry.text}"`,
+            // Check for duplicates using raw vector similarity (bypasses importance/recency weighting)
+            const existing = await context.store.vectorSearch(vector, 1, 0.1, [targetScope]);
+
+            if (existing.length > 0 && existing[0].score > 0.98) {
+              return {
+                content: [
+                  {
+                    type: "text",
+                    text: `Similar memory already exists: "${existing[0].entry.text}"`,
+                  },
+                ],
+                details: {
+                  action: "duplicate",
+                  existingId: existing[0].entry.id,
+                  existingText: existing[0].entry.text,
+                  existingScope: existing[0].entry.scope,
+                  similarity: existing[0].score,
+                  existingKnowledgeUnit: describeKnowledgeUnit(existing[0].entry),
                 },
-              ],
+              };
+            }
+
+            const metadata = effectiveAtomic
+              ? buildAtomicMemoryMetadata(category, {
+                  ...effectiveAtomic,
+                  confidence: effectiveAtomic.confidence ?? safeImportance,
+                })
+              : undefined;
+
+            const entry = await context.store.store({
+              text,
+              vector,
+              importance: safeImportance,
+              category: category as any,
+              scope: targetScope,
+              ...(metadata ? { metadata } : {}),
+            });
+
+            const atomicMemory = extractAtomicMemory(entry.metadata);
+            const knowledgeUnit = describeKnowledgeUnit(entry);
+
+            return {
+              content: [{ type: "text", text: `Stored: "${text.slice(0, 100)}${text.length > 100 ? '...' : ''}" in scope '${targetScope}'` }],
               details: {
-                action: "duplicate",
-                existingId: existing[0].entry.id,
-                existingText: existing[0].entry.text,
-                existingScope: existing[0].entry.scope,
-                similarity: existing[0].score,
-                existingKnowledgeUnit: describeKnowledgeUnit(existing[0].entry),
+                action: "created",
+                id: entry.id,
+                scope: entry.scope,
+                category: entry.category,
+                importance: entry.importance,
+                ...(atomicMemory ? { atomic: atomicMemory } : {}),
+                knowledgeUnit,
               },
             };
           }
 
-          const inferredAtomic = inferAtomicForStore(category, text, safeImportance);
-          const effectiveAtomic = atomic ?? inferredAtomic;
-          const metadata = effectiveAtomic
-            ? buildAtomicMemoryMetadata(category, {
-                ...effectiveAtomic,
-                confidence: effectiveAtomic.confidence ?? safeImportance,
-              })
-            : undefined;
-
-          const entry = await context.store.store({
+          const normalizedEntries = await context.normalizer.normalizeCandidate({
             text,
-            vector,
-            importance: safeImportance,
+            role: "user",
+            sourceKind: effectiveAtomic?.sourceKind ?? "user",
             category: category as any,
+            unitType: effectiveAtomic?.unitType ?? (inferredAtomic?.unitType ?? "other"),
+          }, {
+            agentId: context.agentId,
             scope: targetScope,
-            ...(metadata ? { metadata } : {}),
+            source: "memory_store",
+            confidence: safeImportance,
+            sourceRef: "memory_store",
           });
 
-          const atomicMemory = extractAtomicMemory(entry.metadata);
-          const knowledgeUnit = describeKnowledgeUnit(entry);
+          const created = await storeDrafts(normalizedEntries, context, targetScope, safeImportance);
 
+          if (created.length === 0) {
+            return {
+              content: [{ type: "text", text: `No new memory stored. Normalized result matched existing memories in scope '${targetScope}'.` }],
+              details: {
+                action: "duplicate_after_normalization",
+                scope: targetScope,
+                normalized: normalizedEntries.map((entry) => ({
+                  text: entry.canonicalText,
+                  category: entry.category,
+                  atomic: entry.atomic,
+                })),
+              },
+            };
+          }
+
+          const knowledgeUnits = created.map((entry) => describeKnowledgeUnit(entry));
           return {
-            content: [{ type: "text", text: `Stored: "${text.slice(0, 100)}${text.length > 100 ? '...' : ''}" in scope '${targetScope}'` }],
+            content: [{
+              type: "text",
+              text: created.length === 1
+                ? `Stored normalized memory in scope '${targetScope}': "${created[0].text.slice(0, 100)}${created[0].text.length > 100 ? "..." : ""}"`
+                : `Stored ${created.length} normalized memories in scope '${targetScope}'.`,
+            }],
             details: {
-              action: "created",
-              id: entry.id,
-              scope: entry.scope,
-              category: entry.category,
-              importance: entry.importance,
-              ...(atomicMemory ? { atomic: atomicMemory } : {}),
-              knowledgeUnit,
+              action: created.length === 1 ? "created" : "created_batch",
+              count: created.length,
+              ids: created.map((entry) => entry.id),
+              memories: created.map((entry) => ({
+                id: entry.id,
+                text: entry.text,
+                category: entry.category,
+                scope: entry.scope,
+                importance: entry.importance,
+                atomic: extractAtomicMemory(entry.metadata),
+              })),
+              knowledgeUnits,
+              normalization: normalizedEntries.map((entry) => ({
+                canonicalText: entry.canonicalText,
+                category: entry.category,
+                atomic: entry.atomic,
+                normalizationMode: entry.normalizationMode,
+                reason: entry.reason,
+              })),
             },
           };
         } catch (error) {

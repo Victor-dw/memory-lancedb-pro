@@ -1,5 +1,8 @@
 import { buildAtomicMemoryMetadata, type AtomicMemoryUnitType } from "./atomic-memory.js";
 import type { Embedder } from "./embedder.js";
+import type { createMemoryNormalizer } from "./normalizer.js";
+import { isRuntimeChatter } from "./normalization-rules.js";
+import type { NormalizedMemoryDraft } from "./normalization-types.js";
 import type { MemoryEntry, MemoryStore } from "./store.js";
 
 const MEMORY_TRIGGERS = [
@@ -50,11 +53,23 @@ export interface StoreAutoCaptureParams {
   limit?: number;
 }
 
+export interface NormalizeAndStoreAutoCaptureParams extends StoreAutoCaptureParams {
+  normalizer: ReturnType<typeof createMemoryNormalizer>;
+  agentId?: string;
+}
+
 export function shouldCapture(text: string): boolean {
-  const s = text.trim();
+  let s = text.trim();
+
+  // Strip OpenClaw metadata headers before trigger matching so transport/session
+  // wrappers do not get mistaken for meaningful memory content.
+  const metadataPattern = /^(Conversation info|Sender) \(untrusted metadata\):[\s\S]*?\n\s*\n/gim;
+  s = s.replace(metadataPattern, "");
+
   const hasCJK = /[\u4e00-\u9fff\u3040-\u309f\u30a0-\u30ff\uac00-\ud7af]/.test(s);
   const minLen = hasCJK ? 4 : 10;
   if (s.length < minLen || s.length > 500) return false;
+  if (isRuntimeChatter(s)) return false;
   if (s.includes("<relevant-memories>")) return false;
   if (s.startsWith("<") && s.includes("</")) return false;
   if (s.includes("**") && s.includes("\n-")) return false;
@@ -151,6 +166,50 @@ export function extractAutoCaptureCandidates(
   return candidates;
 }
 
+async function storeNormalizedDrafts({
+  drafts,
+  store,
+  embedder,
+  scope,
+  importance = 0.7,
+}: {
+  drafts: NormalizedMemoryDraft[];
+  store: MemoryStore;
+  embedder: Pick<Embedder, "embedPassage">;
+  scope: string;
+  importance?: number;
+}): Promise<MemoryEntry[]> {
+  const stored: MemoryEntry[] = [];
+
+  for (const draft of drafts) {
+    const vector = await embedder.embedPassage(draft.canonicalText);
+    const existing = await store.vectorSearch(vector, 1, 0.1, [scope]);
+    if (existing.length > 0 && existing[0].score > 0.95) {
+      continue;
+    }
+
+    const metadata = buildAtomicMemoryMetadata(draft.category, {
+      unitType: draft.atomic.unitType,
+      sourceKind: draft.atomic.sourceKind,
+      confidence: draft.atomic.confidence ?? importance,
+      sourceRef: draft.atomic.sourceRef,
+      tags: draft.atomic.tags,
+    });
+
+    const entry = await store.store({
+      text: draft.canonicalText,
+      vector,
+      importance,
+      category: draft.category,
+      scope,
+      ...(metadata ? { metadata } : {}),
+    });
+    stored.push(entry);
+  }
+
+  return stored;
+}
+
 export async function storeAutoCaptureCandidates({
   candidates,
   store,
@@ -186,4 +245,36 @@ export async function storeAutoCaptureCandidates({
   }
 
   return stored;
+}
+
+export async function normalizeAndStoreAutoCaptureCandidates({
+  candidates,
+  store,
+  embedder,
+  scope,
+  importance = 0.7,
+  limit = 3,
+  normalizer,
+  agentId,
+}: NormalizeAndStoreAutoCaptureParams): Promise<MemoryEntry[]> {
+  const normalizedDrafts: NormalizedMemoryDraft[] = [];
+
+  for (const candidate of candidates.slice(0, limit)) {
+    const entries = await normalizer.normalizeCandidate(candidate, {
+      agentId,
+      scope,
+      source: "auto_capture",
+      confidence: importance,
+      sourceRef: "auto_capture",
+    });
+    normalizedDrafts.push(...entries.slice(0, limit));
+  }
+
+  return storeNormalizedDrafts({
+    drafts: normalizedDrafts.slice(0, limit),
+    store,
+    embedder,
+    scope,
+    importance,
+  });
 }
